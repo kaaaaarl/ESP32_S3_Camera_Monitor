@@ -12,67 +12,70 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 /**********************************************************************
-  文件名称 / Filename : app_httpd.cpp
-  文件用途 / File Purpose : HTTP服务器实现 / HTTP Server Implementation
-               本文件实现了Web服务器功能，提供视频流、拍照等接口
-               This file implements web server functionality, providing video streaming, photo capture, and other interfaces
-               主要功能包括 / Main Features:
-               1. 视频流接口（/stream）/ Video streaming interface (/stream)
-               2. 拍照接口（/capture）/ Photo capture interface (/capture)
-               3. 系统状态接口（/status）/ System status interface (/status)
-               4. 摄像头参数控制接口（分辨率、图像质量、亮度、对比度、饱和度）/ Camera parameter control interface (resolution, quality, brightness, contrast, saturation)
-               5. 系统运行时长统计 / System uptime statistics
-               6. HTTP Basic Authentication认证 / HTTP Basic Authentication
-               7. 会话管理（14天过期）/ Session management (14 days expiration)
-  作者 / Author : ESP32-S3监控项目 / ESP32-S3 Monitoring Project
-  修改日期 / Modification Date : 2026-01-28
-  硬件平台 / Hardware Platform : ESP32S3-EYE开发板 / ESP32S3-EYE Development Board
-  依赖库 / Dependencies : esp_http_server.h - HTTP服务器库 / HTTP Server Library
-               esp_camera.h - 摄像头库 / Camera Library
-               sd_read_write.h - SD卡读写库 / SD Card Read/Write Library
-               auth.h - 认证模块 / Authentication Module
-  使用说明 / Usage Instructions : 1. 调用startCameraServer()启动HTTP服务器 / Call startCameraServer() to start HTTP server
-               2. 通过Web界面或API访问各项功能 / Access features via web interface or API
-               3. 首次访问需要输入用户名和密码 / First access requires username and password
-               4. 登录后14天内无需重复验证 / No need to re-authenticate within 14 days after login
-  参数调整 / Parameter Adjustment : JSON缓冲区大小 - 2048字节，用于存储系统状态信息 / JSON buffer size - 2048 bytes, used to store system status information
-               调整建议：如需添加更多状态信息，可适当增大缓冲区 / Adjustment suggestion: Increase buffer size if more status information is needed
-  最新更新 / Latest Updates : 1. 添加SD卡空间信息到status接口（GB单位）/ Added SD card space information to status interface (GB unit)
-               2. 支持动态调整摄像头分辨率、图像质量、亮度、对比度、饱和度 / Support dynamic adjustment of camera resolution, quality, brightness, contrast, saturation
-               3. 删除视频录制控制接口（/record/start、/record/stop、/record/status）/ Removed video recording control interfaces (/record/start, /record/stop, /record/status)
-               4. 删除视频录制任务（videoRecordTask）/ Removed video recording task (videoRecordTask)
-               5. 添加HTTP Basic Authentication认证 / Added HTTP Basic Authentication
-               6. 添加会话管理功能（14天过期）/ Added session management (14 days expiration)
-               7. 为主页、视频流、拍照接口、摄像头控制接口添加认证保护 / Added authentication protection to main page, video stream, photo capture, and camera control interfaces
-  注意事项 / Important Notes : 视频流和拍照功能都需要摄像头正常工作 / Video streaming and photo capture require camera to work properly
-               时钟频率需要在启动时设置，不支持运行时动态调整 / Clock frequency must be set at startup, runtime adjustment not supported
-               视频录制功能在系统启动时自动开始，无需手动操作 / Video recording starts automatically on boot, no manual operation needed
-               Web前端已移除视频录制控制界面，录制完全自动化 / Web frontend has removed video recording control interface, recording is fully automated
-               所有敏感接口都需要认证，用户名和密码在auth.h中定义 / All sensitive interfaces require authentication, username and password are defined in auth.h
-               会话14天后自动过期，需要重新登录 / Sessions expire automatically after 14 days, need to re-login
+  Filename    : app_httpd.cpp
+  Description : HTTP servers of the pan/tilt camera (see docs/PROTOCOL.md).
+
+  Port 80 (camera_httpd):
+    /          web app (source web/index.html -> web_index_html_gz.h)
+    /ws        WebSocket control channel (line protocol, events to all clients)
+    /cmd       HTTP fallback: GET /cmd?c=<url-encoded command line>
+    /capture   fresh JPEG as a download
+    /photo     photo taken via PHOTO: GET /photo?id=<id>
+    /status    camera/system status (JSON)
+    /control   camera sensor settings: GET /control?var=<name>&val=<int>
+  Port 81 (stream_httpd):
+    /stream    MJPEG stream
+
+  Every endpoint checks auth_verify() (session cookie, IP authorization or
+  HTTP Basic auth; always succeeds with ENABLE_AUTH = 0).
+
+  WebSocket clients: the fds of authenticated /ws connections are kept in
+  s_ws_fds. They are added in the handshake call of ws_handler and removed
+  in the server's close_fn or when a send fails, all in the httpd task.
+  Events from other tasks are handed over with httpd_queue_work(), so every
+  WebSocket send happens in the httpd task.
 **********************************************************************/
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "esp_http_server.h"
 #include "esp_timer.h"
 #include "esp_camera.h"
 #include "img_converters.h"
-#include "fb_gfx.h"
-#include "driver/ledc.h"
-#include "sdkconfig.h"
-#include "camera_index.h"
-#include "sd_read_write.h"
-#include "auth.h"
-#include "stepper_control.h"
-#include "ota_server.h"
-#include "led_control.h"
-
-#if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_ARDUHAL_ESP_LOG)
-#include "esp32-hal-log.h"
-#define TAG ""
-#else
 #include "esp_log.h"
-static const char *TAG = "camera_httpd";
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+
+#include "config.h"
+#include "web_index_html_gz.h"
+#include "auth.h"
+#include "control_protocol.h"
+#include "stepper_control.h"
+#include "led_control.h"
+#if SAVE_PHOTOS_TO_SD
+#include "sd_read_write.h"
 #endif
+// After the Arduino headers: lwip's INADDR_NONE macro clashes with IPAddress.h
+#include "lwip/sockets.h"
+
+#ifndef CONFIG_HTTPD_WS_SUPPORT
+#error "CONFIG_HTTPD_WS_SUPPORT is required for the /ws control channel"
+#endif
+
+static const char *TAG = "httpd";
+
+// Max. simultaneous WebSocket clients (phone, PC, remote, test script, ...)
+#ifndef CONTROL_WS_MAX_CLIENTS
+#define CONTROL_WS_MAX_CLIENTS 5
+#endif
+
+// STATE broadcast periods
+#define STATE_PERIOD_MOVING_US  100000   // 10 Hz
+#define STATE_PERIOD_IDLE_US   1000000   // 1 Hz
+#define STATE_TASK_TICK_MS          50
 
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char *_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -82,206 +85,560 @@ static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %
 httpd_handle_t stream_httpd = NULL;
 httpd_handle_t camera_httpd = NULL;
 
-#ifdef CONFIG_LED_ILLUMINATOR_ENABLED
-int led_duty = 0;
-bool isStreaming = false;
-#ifdef CONFIG_LED_LEDC_LOW_SPEED_MODE
-#define CONFIG_LED_LEDC_SPEED_MODE LEDC_LOW_SPEED_MODE
-#else
-#define CONFIG_LED_LEDC_SPEED_MODE LEDC_HIGH_SPEED_MODE
-#endif
-#endif
+// ===================================================================
+// WebSocket client list
+// ===================================================================
 
-typedef struct
+static portMUX_TYPE s_ws_mux = portMUX_INITIALIZER_UNLOCKED;
+static int s_ws_fds[CONTROL_WS_MAX_CLIENTS];
+static int s_ws_count = 0;
+// fd of the client whose last JOY was non-zero (-1 = none). httpd task only.
+static int s_joy_fd = -1;
+
+static void ws_list_init(void)
 {
-    httpd_req_t *req;
+    for (int i = 0; i < CONTROL_WS_MAX_CLIENTS; i++) {
+        s_ws_fds[i] = -1;
+    }
+    s_ws_count = 0;
+}
+
+static bool ws_add(int fd)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_ws_mux);
+    for (int i = 0; i < CONTROL_WS_MAX_CLIENTS; i++) {
+        if (s_ws_fds[i] == fd) {   // already listed (should not happen)
+            ok = true;
+            break;
+        }
+    }
+    for (int i = 0; !ok && i < CONTROL_WS_MAX_CLIENTS; i++) {
+        if (s_ws_fds[i] < 0) {
+            s_ws_fds[i] = fd;
+            s_ws_count++;
+            ok = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_ws_mux);
+    return ok;
+}
+
+// httpd task only (close_fn, send errors).
+static void ws_remove(int fd)
+{
+    bool removed = false;
+    portENTER_CRITICAL(&s_ws_mux);
+    for (int i = 0; i < CONTROL_WS_MAX_CLIENTS; i++) {
+        if (s_ws_fds[i] == fd) {
+            s_ws_fds[i] = -1;
+            s_ws_count--;
+            removed = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_ws_mux);
+
+    if (removed) {
+        ESP_LOGI(TAG, "WS client fd %d gone", fd);
+    }
+    // The client that was jogging disappeared: stop now instead of waiting
+    // for JOY_TIMEOUT_MS.
+    if (fd == s_joy_fd) {
+        s_joy_fd = -1;
+        stepper_jog(0.0f, 0.0f);
+    }
+}
+
+static int ws_snapshot(int *fds)
+{
+    int n = 0;
+    portENTER_CRITICAL(&s_ws_mux);
+    for (int i = 0; i < CONTROL_WS_MAX_CLIENTS; i++) {
+        if (s_ws_fds[i] >= 0) {
+            fds[n++] = s_ws_fds[i];
+        }
+    }
+    portEXIT_CRITICAL(&s_ws_mux);
+    return n;
+}
+
+static int ws_client_count(void)
+{
+    portENTER_CRITICAL(&s_ws_mux);
+    int n = s_ws_count;
+    portEXIT_CRITICAL(&s_ws_mux);
+    return n;
+}
+
+// Session close callback of the port-80 server. It runs before the fd is
+// closed (and can be reused), for every session. With a custom close_fn the
+// server does not close the socket itself.
+static void camera_httpd_close_fn(httpd_handle_t hd, int fd)
+{
+    (void)hd;
+    ws_remove(fd);
+    close(fd);
+}
+
+static esp_err_t ws_send_frame(httpd_req_t *req, httpd_ws_type_t type, const uint8_t *data, size_t len)
+{
+    httpd_ws_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.final = true;
+    frame.type = type;
+    frame.payload = (uint8_t *)data;
+    frame.len = len;
+    return httpd_ws_send_frame(req, &frame);
+}
+
+// Send a text frame from within ws_handler (synchronous, httpd task).
+static esp_err_t ws_send_text(httpd_req_t *req, const char *text)
+{
+    return ws_send_frame(req, HTTPD_WS_TYPE_TEXT, (const uint8_t *)text, strlen(text));
+}
+
+// Detect dead peers (phone left the Wi-Fi) within ~10 s and keep a stalled
+// client from blocking the httpd task for long.
+static void ws_tune_socket(int fd)
+{
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+    int idle = 5, intvl = 2, cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+    struct timeval tv;
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+// ---- Broadcast (any task -> httpd task) ----------------------------
+
+typedef struct {
     size_t len;
-} jpg_chunking_t;
+    char text[CONTROL_REPLY_MAX];
+} ws_msg_t;
 
-typedef struct
+// Runs in the httpd task.
+static void ws_broadcast_work(void *arg)
 {
-    size_t size;  //number of values used for filtering
-    size_t index; //current value index
-    size_t count; //value count
-    int sum;
-    int *values; //array to be filled with values
-} ra_filter_t;
+    ws_msg_t *msg = (ws_msg_t *)arg;
+    int fds[CONTROL_WS_MAX_CLIENTS];
+    int n = ws_snapshot(fds);
 
-static ra_filter_t ra_filter;
-
-static ra_filter_t *ra_filter_init(ra_filter_t *filter, size_t sample_size)
-{
-    memset(filter, 0, sizeof(ra_filter_t));
-
-    filter->values = (int *)malloc(sample_size * sizeof(int));
-    if (!filter->values)
-    {
-        return NULL;
+    for (int i = 0; i < n; i++) {
+        int fd = fds[i];
+        if (httpd_ws_get_fd_info(camera_httpd, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
+            ws_remove(fd);   // closed, or fd now belongs to a plain HTTP request
+            continue;
+        }
+        httpd_ws_frame_t frame;
+        memset(&frame, 0, sizeof(frame));
+        frame.final = true;
+        frame.type = HTTPD_WS_TYPE_TEXT;
+        frame.payload = (uint8_t *)msg->text;
+        frame.len = msg->len;
+        if (httpd_ws_send_frame_async(camera_httpd, fd, &frame) != ESP_OK) {
+            ESP_LOGW(TAG, "WS send to fd %d failed, closing", fd);
+            ws_remove(fd);
+            httpd_sess_trigger_close(camera_httpd, fd);
+        }
     }
-    memset(filter->values, 0, sample_size * sizeof(int));
-
-    filter->size = sample_size;
-    return filter;
+    free(msg);
 }
 
-
-
-#ifdef CONFIG_LED_ILLUMINATOR_ENABLED
-void enable_led(bool en)
-{ // Turn LED On or Off
-    int duty = en ? led_duty : 0;
-    if (en && isStreaming && (led_duty > CONFIG_LED_MAX_INTENSITY))
-    {
-        duty = CONFIG_LED_MAX_INTENSITY;
-    }
-    ledc_set_duty(CONFIG_LED_LEDC_SPEED_MODE, CONFIG_LED_LEDC_CHANNEL, duty);
-    ledc_update_duty(CONFIG_LED_LEDC_SPEED_MODE, CONFIG_LED_LEDC_CHANNEL);
-    ESP_LOGI(TAG, "Set LED intensity to %d", duty);
-}
-#endif
-
-static esp_err_t bmp_handler(httpd_req_t *req)
+// Queue a line for all WebSocket clients. Safe from any task.
+static void ws_broadcast(const char *line)
 {
-    camera_fb_t *fb = NULL;
-    esp_err_t res = ESP_OK;
-#if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
-    uint64_t fr_start = esp_timer_get_time();
-#endif
-    fb = esp_camera_fb_get();
-    if (!fb)
-    {
-        ESP_LOGE(TAG, "Camera capture failed");
-        httpd_resp_send_500(req);
+    if (!camera_httpd || ws_client_count() == 0) {
+        return;
+    }
+    ws_msg_t *msg = (ws_msg_t *)malloc(sizeof(ws_msg_t));
+    if (!msg) {
+        return;
+    }
+    strlcpy(msg->text, line, sizeof(msg->text));
+    msg->len = strlen(msg->text);
+    if (httpd_queue_work(camera_httpd, ws_broadcast_work, msg) != ESP_OK) {
+        free(msg);
+    }
+}
+
+// ---- STATE / LIMIT broadcaster ---------------------------------------
+
+// Bit 0/1 = yaw min/max, bit 2/3 = pitch min/max. Set in the stepper task.
+static uint32_t s_limit_pending = 0;
+
+static void on_stepper_limit(stepper_axis_t axis, bool at_max)
+{
+    uint32_t bit = 1u << ((axis == AXIS_PITCH ? 2 : 0) + (at_max ? 1 : 0));
+    __atomic_fetch_or(&s_limit_pending, bit, __ATOMIC_RELAXED);
+}
+
+static void state_task(void *arg)
+{
+    (void)arg;
+    TickType_t wake = xTaskGetTickCount();
+    int64_t last_state = 0;
+    bool was_moving = false;
+    char line[CONTROL_REPLY_MAX];
+
+    for (;;) {
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(STATE_TASK_TICK_MS));
+
+        uint32_t limits = __atomic_exchange_n(&s_limit_pending, 0, __ATOMIC_RELAXED);
+        for (int b = 0; b < 4; b++) {
+            if (limits & (1u << b)) {
+                control_format_limit(line, sizeof(line), (b & 2) ? AXIS_PITCH : AXIS_YAW, (b & 1) != 0);
+                ws_broadcast(line);
+            }
+        }
+
+        if (ws_client_count() == 0) {
+            continue;
+        }
+        bool moving = stepper_is_moving();
+        int64_t now = esp_timer_get_time();
+        int64_t period = moving ? STATE_PERIOD_MOVING_US : STATE_PERIOD_IDLE_US;
+        // Also report at once when a move starts or ends (final position).
+        if (moving != was_moving || now - last_state >= period) {
+            control_format_state(line, sizeof(line));
+            ws_broadcast(line);
+            last_state = now;
+        }
+        was_moving = moving;
+    }
+}
+
+// ===================================================================
+// Helpers
+// ===================================================================
+
+static bool authorized(httpd_req_t *req, const char *what)
+{
+    auth_result_t r = auth_verify(req);
+    if (r != AUTH_SUCCESS) {
+        ESP_LOGW(TAG, "%s: authentication failed (%d)", what, r);
+        return false;
+    }
+    return true;
+}
+
+// In-place URL decoding ('+' = space, %XX).
+static void url_decode(char *s)
+{
+    char *out = s;
+    for (char *in = s; *in; in++) {
+        if (*in == '+') {
+            *out++ = ' ';
+        } else if (*in == '%' && isxdigit((unsigned char)in[1]) && isxdigit((unsigned char)in[2])) {
+            char hex[3] = {in[1], in[2], 0};
+            *out++ = (char)strtol(hex, NULL, 16);
+            in += 2;
+        } else {
+            *out++ = *in;
+        }
+    }
+    *out = '\0';
+}
+
+// Get a URL-decoded query parameter. False if missing or too long.
+static bool get_query_param(httpd_req_t *req, const char *key, char *val, size_t val_len)
+{
+    char query[3 * CONTROL_LINE_MAX + 8];
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen == 0 || qlen >= sizeof(query) ||
+        httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, key, val, val_len) != ESP_OK) {
+        return false;
+    }
+    url_decode(val);
+    return true;
+}
+
+static esp_err_t send_jpeg_download(httpd_req_t *req, const uint8_t *buf, size_t len, const char *ts)
+{
+    char disposition[64];
+    snprintf(disposition, sizeof(disposition), "attachment; filename=\"IMG_%s.jpg\"", ts);
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Content-Disposition", disposition);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, (const char *)buf, len);
+}
+
+// ===================================================================
+// Handlers (port 80)
+// ===================================================================
+
+static esp_err_t index_handler(httpd_req_t *req)
+{
+    if (!authorized(req, "/")) {
+        return auth_send_401(req);   // browser shows its login dialog
+    }
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    return httpd_resp_send(req, (const char *)web_index_html_gz, WEB_INDEX_HTML_GZ_LEN);
+}
+
+static esp_err_t ws_handler(httpd_req_t *req)
+{
+    int fd = httpd_req_to_sockfd(req);
+
+    if (req->method == HTTP_GET) {
+        // Handshake. esp_http_server has already sent "101 Switching
+        // Protocols" at this point, so a rejected client is closed with a
+        // close frame right after the upgrade.
+        if (!authorized(req, "/ws")) {
+            static const uint8_t policy[2] = {1008 >> 8, 1008 & 0xFF};
+            ws_send_frame(req, HTTPD_WS_TYPE_CLOSE, policy, sizeof(policy));
+            return ESP_FAIL;
+        }
+        if (!ws_add(fd)) {
+            ESP_LOGW(TAG, "WS: too many clients");
+            static const uint8_t again[2] = {1013 >> 8, 1013 & 0xFF};
+            ws_send_frame(req, HTTPD_WS_TYPE_CLOSE, again, sizeof(again));
+            return ESP_FAIL;
+        }
+        ws_tune_socket(fd);
+        ESP_LOGI(TAG, "WS client fd %d connected", fd);
+
+        char line[CONTROL_REPLY_MAX];
+        snprintf(line, sizeof(line), "HELLO %s", FIRMWARE_VERSION);
+        esp_err_t ret = ws_send_text(req, line);
+        if (ret == ESP_OK) {
+            control_format_state(line, sizeof(line));
+            ret = ws_send_text(req, line);
+        }
+        return ret;   // on error the session is closed -> close_fn removes fd
+    }
+
+    // A data frame on an established connection (control frames are
+    // answered by the server itself).
+    httpd_ws_frame_t frame;
+    uint8_t buf[CONTROL_LINE_MAX + 1];
+    memset(&frame, 0, sizeof(frame));
+    esp_err_t ret = httpd_ws_recv_frame(req, &frame, 0);   // length only
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if (frame.len > CONTROL_LINE_MAX) {
+        ESP_LOGW(TAG, "WS: frame too long (%u), closing", (unsigned)frame.len);
         return ESP_FAIL;
     }
-
-    httpd_resp_set_type(req, "image/x-windows-bmp");
-    httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.bmp");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-    char ts[32];
-    snprintf(ts, 32, "%ld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
-    httpd_resp_set_hdr(req, "X-Timestamp", (const char *)ts);
-
-
-    uint8_t * buf = NULL;
-    size_t buf_len = 0;
-    bool converted = frame2bmp(fb, &buf, &buf_len);
-    esp_camera_fb_return(fb);
-    if(!converted){
-        ESP_LOGE(TAG, "BMP Conversion failed");
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
+    frame.payload = buf;
+    if (frame.len > 0) {
+        ret = httpd_ws_recv_frame(req, &frame, frame.len);
+        if (ret != ESP_OK) {
+            return ret;
+        }
     }
-    res = httpd_resp_send(req, (const char *)buf, buf_len);
-    free(buf);
-#if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
-    uint64_t fr_end = esp_timer_get_time();
-#endif
-    ESP_LOGI(TAG, "BMP: %llums, %uB", (uint64_t)((fr_end - fr_start) / 1000), buf_len);
-    return res;
+    buf[frame.len] = '\0';
+    if (frame.type != HTTPD_WS_TYPE_TEXT) {
+        return ESP_OK;
+    }
+
+    char reply[CONTROL_REPLY_MAX];
+    int flags = control_exec((const char *)buf, reply, sizeof(reply));
+    if (flags & CONTROL_F_JOY_ACTIVE) {
+        s_joy_fd = fd;
+    } else if ((flags & CONTROL_F_JOY_IDLE) && s_joy_fd == fd) {
+        s_joy_fd = -1;
+    }
+    if (reply[0]) {
+        ret = ws_send_text(req, reply);
+    }
+    if (ret == ESP_OK && (flags & CONTROL_F_SEND_STATE)) {
+        control_format_state(reply, sizeof(reply));
+        ret = ws_send_text(req, reply);
+    }
+    return ret;
 }
 
-static size_t jpg_encode_stream(void *arg, size_t index, const void *data, size_t len)
+static esp_err_t cmd_handler(httpd_req_t *req)
 {
-    jpg_chunking_t *j = (jpg_chunking_t *)arg;
-    if (!index)
-    {
-        j->len = 0;
+    if (!authorized(req, "/cmd")) {
+        return auth_send_401(req);
     }
-    if (httpd_resp_send_chunk(j->req, (const char *)data, len) != ESP_OK)
-    {
-        return 0;
+    char line[3 * CONTROL_LINE_MAX + 1];   // still URL-encoded when read
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (!get_query_param(req, "c", line, sizeof(line))) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "ERR ? usage");
     }
-    j->len += len;
-    return len;
+
+    char body[2 * CONTROL_REPLY_MAX];
+    int flags = control_exec(line, body, CONTROL_REPLY_MAX);
+    if (flags & (CONTROL_F_JOY_ACTIVE | CONTROL_F_JOY_IDLE)) {
+        s_joy_fd = -1;   // no connection to watch; JOY_TIMEOUT_MS applies
+    }
+    if (flags & CONTROL_F_SEND_STATE) {
+        size_t n = strlen(body);
+        body[n++] = '\n';
+        control_format_state(body + n, sizeof(body) - n);
+    }
+    return httpd_resp_sendstr(req, body);
 }
 
 static esp_err_t capture_handler(httpd_req_t *req)
 {
-    // 验证认证
-    auth_result_t auth_result = auth_verify(req);
-    if(auth_result != AUTH_SUCCESS) {
-        ESP_LOGW(TAG, "Capture handler: authentication failed (%d)", auth_result);
+    if (!authorized(req, "/capture")) {
         return auth_send_401(req);
     }
-
-    camera_fb_t *fb = NULL;
-    esp_err_t res = ESP_OK;
-#if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
-    int64_t fr_start = esp_timer_get_time();
-    size_t fb_len = 0;
-#endif
-
-#ifdef CONFIG_LED_ILLUMINATOR_ENABLED
-    enable_led(true);
-    vTaskDelay(150 / portTICK_PERIOD_MS); // The LED needs to be turned on ~150ms before the call to esp_camera_fb_get()
-    fb = esp_camera_fb_get();             // or it won't be visible in the frame. A better way to do this is needed.
-    enable_led(false);
-#else
-    fb = esp_camera_fb_get();
-#endif
-
-    if (!fb)
-    {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb || fb->format != PIXFORMAT_JPEG) {
         ESP_LOGE(TAG, "Camera capture failed");
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
+        if (fb) {
+            esp_camera_fb_return(fb);
+        }
+        return httpd_resp_send_500(req);
     }
-
-    // 触发拍照LED闪烁 / Trigger photo LED flash
     led_set_status(LED_PHOTO_FLASH);
 
-    // 保存照片到SD卡
-    bool saveSuccess = savePhotoToSD(fb->buf, fb->len);
-    if(saveSuccess){
-        ESP_LOGI(TAG, "Photo saved to SD card successfully");
-    } else {
+#if SAVE_PHOTOS_TO_SD
+    if (!savePhotoToSD(fb->buf, fb->len)) {
         ESP_LOGE(TAG, "Failed to save photo to SD card");
     }
-
-    httpd_resp_set_type(req, "image/jpeg");
-    httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-    char ts[32];
-    snprintf(ts, 32, "%ld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
-    httpd_resp_set_hdr(req, "X-Timestamp", (const char *)ts);
-
-    if (fb->format == PIXFORMAT_JPEG)
-    {
-#if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
-        fb_len = fb->len;
 #endif
-        res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-    }
-    else
-    {
-        jpg_chunking_t jchunk = {req, 0};
-        res = frame2jpg_cb(fb, 80, jpg_encode_stream, &jchunk) ? ESP_OK : ESP_FAIL;
-        httpd_resp_send_chunk(req, NULL, 0);
-#if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
-        fb_len = jchunk.len;
-#endif
-    }
+
+    char ts[CONTROL_TS_LEN];
+    control_timestamp(ts);
+    esp_err_t res = send_jpeg_download(req, fb->buf, fb->len, ts);
     esp_camera_fb_return(fb);
-#if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
-    int64_t fr_end = esp_timer_get_time();
-#endif
-    ESP_LOGI(TAG, "JPG: %uB %ums", (uint32_t)(fb_len), (uint32_t)((fr_end - fr_start) / 1000));
     return res;
 }
 
+static esp_err_t photo_handler(httpd_req_t *req)
+{
+    if (!authorized(req, "/photo")) {
+        return auth_send_401(req);
+    }
+    char id_str[12];
+    char *end = NULL;
+    long id = 0;
+    if (get_query_param(req, "id", id_str, sizeof(id_str))) {
+        id = strtol(id_str, &end, 10);
+    }
+    control_photo_t photo;
+    if (id <= 0 || !end || *end != '\0' || !control_photo_acquire((int32_t)id, &photo)) {
+        return httpd_resp_send_404(req);
+    }
+    esp_err_t res = send_jpeg_download(req, photo.buf, photo.len, photo.ts);
+    control_photo_release();
+    return res;
+}
+
+static esp_err_t status_handler(httpd_req_t *req)
+{
+    if (!authorized(req, "/status")) {
+        return auth_send_401(req);
+    }
+
+    char json[640];
+    extern unsigned long getUptimeSeconds();
+    unsigned long uptime = getUptimeSeconds();
+    stepper_state_t y, p;
+    stepper_get_state(AXIS_YAW, &y);
+    stepper_get_state(AXIS_PITCH, &p);
+
+    int n = snprintf(json, sizeof(json),
+                     "{\"version\":\"%s\",\"uptime\":\"%02lu:%02lu:%02lu\",\"time\":%lu,"
+                     "\"ws_clients\":%d,\"yaw\":%.1f,\"pitch\":%.1f,\"moving\":%d,\"powered\":%d",
+                     FIRMWARE_VERSION, uptime / 3600, (uptime % 3600) / 60, uptime % 60,
+                     (unsigned long)control_unix_time(), ws_client_count(),
+                     y.deg, p.deg, (y.moving ? 1 : 0) | (p.moving ? 2 : 0),
+                     (y.powered ? 1 : 0) | (p.powered ? 2 : 0));
+    sensor_t *s = esp_camera_sensor_get();
+    if (s && n > 0 && (size_t)n < sizeof(json)) {
+        n += snprintf(json + n, sizeof(json) - n,
+                      ",\"framesize\":%u,\"quality\":%u,\"brightness\":%d,\"contrast\":%d,"
+                      "\"saturation\":%d,\"hmirror\":%u,\"vflip\":%u,\"awb\":%u,\"aec\":%u,\"agc\":%u",
+                      (unsigned)s->status.framesize, (unsigned)s->status.quality,
+                      (int)s->status.brightness, (int)s->status.contrast, (int)s->status.saturation,
+                      (unsigned)s->status.hmirror, (unsigned)s->status.vflip,
+                      (unsigned)s->status.awb, (unsigned)s->status.aec, (unsigned)s->status.agc);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(json) - 1) {
+        return httpd_resp_send_500(req);
+    }
+    json[n++] = '}';
+    json[n] = '\0';
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, json, n);
+}
+
+// Camera sensor settings: /control?var=<name>&val=<int>
+static esp_err_t control_handler(httpd_req_t *req)
+{
+    if (!authorized(req, "/control")) {
+        return auth_send_401(req);
+    }
+    char variable[32];
+    char value[16];
+    if (!get_query_param(req, "var", variable, sizeof(variable)) ||
+        !get_query_param(req, "val", value, sizeof(value))) {
+        return httpd_resp_send_404(req);
+    }
+
+    int val = atoi(value);
+    sensor_t *s = esp_camera_sensor_get();
+    int res = 0;
+    if (!s) {
+        res = -1;
+    } else if (!strcmp(variable, "framesize")) {
+        if (s->pixformat == PIXFORMAT_JPEG) {
+            res = s->set_framesize(s, (framesize_t)val);
+        }
+    }
+    else if (!strcmp(variable, "quality"))        res = s->set_quality(s, val);
+    else if (!strcmp(variable, "contrast"))       res = s->set_contrast(s, val);
+    else if (!strcmp(variable, "brightness"))     res = s->set_brightness(s, val);
+    else if (!strcmp(variable, "saturation"))     res = s->set_saturation(s, val);
+    else if (!strcmp(variable, "gainceiling"))    res = s->set_gainceiling(s, (gainceiling_t)val);
+    else if (!strcmp(variable, "colorbar"))       res = s->set_colorbar(s, val);
+    else if (!strcmp(variable, "awb"))            res = s->set_whitebal(s, val);
+    else if (!strcmp(variable, "agc"))            res = s->set_gain_ctrl(s, val);
+    else if (!strcmp(variable, "aec"))            res = s->set_exposure_ctrl(s, val);
+    else if (!strcmp(variable, "hmirror"))        res = s->set_hmirror(s, val);
+    else if (!strcmp(variable, "vflip"))          res = s->set_vflip(s, val);
+    else if (!strcmp(variable, "awb_gain"))       res = s->set_awb_gain(s, val);
+    else if (!strcmp(variable, "agc_gain"))       res = s->set_agc_gain(s, val);
+    else if (!strcmp(variable, "aec_value"))      res = s->set_aec_value(s, val);
+    else if (!strcmp(variable, "aec2"))           res = s->set_aec2(s, val);
+    else if (!strcmp(variable, "dcw"))            res = s->set_dcw(s, val);
+    else if (!strcmp(variable, "bpc"))            res = s->set_bpc(s, val);
+    else if (!strcmp(variable, "wpc"))            res = s->set_wpc(s, val);
+    else if (!strcmp(variable, "raw_gma"))        res = s->set_raw_gma(s, val);
+    else if (!strcmp(variable, "lenc"))           res = s->set_lenc(s, val);
+    else if (!strcmp(variable, "special_effect")) res = s->set_special_effect(s, val);
+    else if (!strcmp(variable, "wb_mode"))        res = s->set_wb_mode(s, val);
+    else if (!strcmp(variable, "ae_level"))       res = s->set_ae_level(s, val);
+    else {
+        ESP_LOGI(TAG, "Unknown control variable: %s", variable);
+        res = -1;
+    }
+
+    if (res < 0) {
+        return httpd_resp_send_500(req);
+    }
+    return httpd_resp_send(req, NULL, 0);
+}
+
+// ===================================================================
+// Stream (port 81)
+// ===================================================================
+
 static esp_err_t stream_handler(httpd_req_t *req)
 {
-    // 验证认证
-    auth_result_t auth_result = auth_verify(req);
-    if(auth_result != AUTH_SUCCESS) {
-        ESP_LOGW(TAG, "Stream handler: authentication failed (%d)", auth_result);
-        // 视频流认证失败时，返回401并关闭连接
+    if (!authorized(req, "/stream")) {
+        // Close the connection: an <img> would otherwise keep it open.
         httpd_resp_set_status(req, "401 Unauthorized");
         httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"ESP32 Camera\"");
-        httpd_resp_set_hdr(req, "Content-Length", "0");
         httpd_resp_set_hdr(req, "Connection", "close");
         return httpd_resp_send(req, NULL, 0);
     }
@@ -291,613 +648,142 @@ static esp_err_t stream_handler(httpd_req_t *req)
     esp_err_t res = ESP_OK;
     size_t _jpg_buf_len = 0;
     uint8_t *_jpg_buf = NULL;
-    char *part_buf[128];
-
-    static int64_t last_frame = 0;
-    if (!last_frame)
-    {
-        last_frame = esp_timer_get_time();
-    }
+    char part_buf[128];
 
     res = httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
-    if (res != ESP_OK)
-    {
+    if (res != ESP_OK) {
         return res;
     }
-
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "X-Framerate", "60");
 
-#ifdef CONFIG_LED_ILLUMINATOR_ENABLED
-    enable_led(true);
-    isStreaming = true;
-#endif
-
-    while (true)
-    {
+    while (true) {
         fb = esp_camera_fb_get();
-        if (!fb)
-        {
+        if (!fb) {
             ESP_LOGE(TAG, "Camera capture failed");
             res = ESP_FAIL;
-        }
-        else
-        {
+        } else {
             _timestamp.tv_sec = fb->timestamp.tv_sec;
             _timestamp.tv_usec = fb->timestamp.tv_usec;
-
-            if (fb->format != PIXFORMAT_JPEG)
-            {
+            if (fb->format != PIXFORMAT_JPEG) {
                 bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
                 esp_camera_fb_return(fb);
                 fb = NULL;
-                if (!jpeg_converted)
-                {
+                if (!jpeg_converted) {
                     ESP_LOGE(TAG, "JPEG compression failed");
                     res = ESP_FAIL;
                 }
-            }
-            else
-            {
+            } else {
                 _jpg_buf_len = fb->len;
                 _jpg_buf = fb->buf;
             }
         }
-        if (res == ESP_OK)
-        {
+        if (res == ESP_OK) {
             res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
         }
-        if (res == ESP_OK)
-        {
-            size_t hlen = snprintf((char *)part_buf, 128, _STREAM_PART, _jpg_buf_len, _timestamp.tv_sec, _timestamp.tv_usec);
-            res = httpd_resp_send_chunk(req, (const char *)part_buf, hlen);
+        if (res == ESP_OK) {
+            int hlen = snprintf(part_buf, sizeof(part_buf), _STREAM_PART, (unsigned)_jpg_buf_len,
+                                (int)_timestamp.tv_sec, (int)_timestamp.tv_usec);
+            res = httpd_resp_send_chunk(req, part_buf, hlen);
         }
-        if (res == ESP_OK)
-        {
+        if (res == ESP_OK) {
             res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
         }
-        if (fb)
-        {
+        if (fb) {
             esp_camera_fb_return(fb);
             fb = NULL;
             _jpg_buf = NULL;
-        }
-        else if (_jpg_buf)
-        {
+        } else if (_jpg_buf) {
             free(_jpg_buf);
             _jpg_buf = NULL;
         }
-        if (res != ESP_OK)
-        {
-            ESP_LOGE(TAG, "send frame failed failed");
+        if (res != ESP_OK) {
             break;
         }
-        int64_t fr_end = esp_timer_get_time();
-
-        int64_t frame_time = fr_end - last_frame;
-        frame_time /= 1000;
-        ESP_LOGI(TAG, "MJPG: %uB %ums (%.1ffps)",
-                 (uint32_t)(_jpg_buf_len),
-                 (uint32_t)frame_time, 1000.0 / (uint32_t)frame_time);
     }
-
-#ifdef CONFIG_LED_ILLUMINATOR_ENABLED
-    isStreaming = false;
-    enable_led(false);
-#endif
-
     return res;
 }
 
-static esp_err_t parse_get(httpd_req_t *req, char **obuf)
-{
-    char *buf = NULL;
-    size_t buf_len = 0;
-
-    buf_len = httpd_req_get_url_query_len(req) + 1;
-    if (buf_len > 1) {
-        buf = (char *)malloc(buf_len);
-        if (!buf) {
-            httpd_resp_send_500(req);
-            return ESP_FAIL;
-        }
-        if (httpd_req_get_url_query_str(req, buf, buf_len) == ESP_OK) {
-            *obuf = buf;
-            return ESP_OK;
-        }
-        free(buf);
-    }
-    httpd_resp_send_404(req);
-    return ESP_FAIL;
-}
-
-static esp_err_t cmd_handler(httpd_req_t *req)
-{
-    char *buf = NULL;
-    char variable[32];
-    char value[32];
-
-    if (parse_get(req, &buf) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    if (httpd_query_key_value(buf, "var", variable, sizeof(variable)) != ESP_OK ||
-        httpd_query_key_value(buf, "val", value, sizeof(value)) != ESP_OK) {
-        free(buf);
-        httpd_resp_send_404(req);
-        return ESP_FAIL;
-    }
-    free(buf);
-
-    int val = atoi(value);
-    ESP_LOGI(TAG, "%s = %d", variable, val);
-    sensor_t *s = esp_camera_sensor_get();
-    int res = 0;
-
-    if (!strcmp(variable, "framesize")) {
-        if (s->pixformat == PIXFORMAT_JPEG) {
-            res = s->set_framesize(s, (framesize_t)val);
-        }
-    }
-    else if (!strcmp(variable, "quality"))
-        res = s->set_quality(s, val);
-    else if (!strcmp(variable, "contrast"))
-        res = s->set_contrast(s, val);
-    else if (!strcmp(variable, "brightness"))
-        res = s->set_brightness(s, val);
-    else if (!strcmp(variable, "saturation"))
-        res = s->set_saturation(s, val);
-    else if (!strcmp(variable, "gainceiling"))
-        res = s->set_gainceiling(s, (gainceiling_t)val);
-    else if (!strcmp(variable, "colorbar"))
-        res = s->set_colorbar(s, val);
-    else if (!strcmp(variable, "awb"))
-        res = s->set_whitebal(s, val);
-    else if (!strcmp(variable, "agc"))
-        res = s->set_gain_ctrl(s, val);
-    else if (!strcmp(variable, "aec"))
-        res = s->set_exposure_ctrl(s, val);
-    else if (!strcmp(variable, "hmirror"))
-        res = s->set_hmirror(s, val);
-    else if (!strcmp(variable, "vflip"))
-        res = s->set_vflip(s, val);
-    else if (!strcmp(variable, "awb_gain"))
-        res = s->set_awb_gain(s, val);
-    else if (!strcmp(variable, "agc_gain"))
-        res = s->set_agc_gain(s, val);
-    else if (!strcmp(variable, "aec_value"))
-        res = s->set_aec_value(s, val);
-    else if (!strcmp(variable, "aec2"))
-        res = s->set_aec2(s, val);
-    else if (!strcmp(variable, "dcw"))
-        res = s->set_dcw(s, val);
-    else if (!strcmp(variable, "bpc"))
-        res = s->set_bpc(s, val);
-    else if (!strcmp(variable, "wpc"))
-        res = s->set_wpc(s, val);
-    else if (!strcmp(variable, "raw_gma"))
-        res = s->set_raw_gma(s, val);
-    else if (!strcmp(variable, "lenc"))
-        res = s->set_lenc(s, val);
-    else if (!strcmp(variable, "special_effect"))
-        res = s->set_special_effect(s, val);
-    else if (!strcmp(variable, "wb_mode"))
-        res = s->set_wb_mode(s, val);
-    else if (!strcmp(variable, "ae_level"))
-        res = s->set_ae_level(s, val);
-#ifdef CONFIG_LED_ILLUMINATOR_ENABLED
-    else if (!strcmp(variable, "led_intensity")) {
-        led_duty = val;
-        if (isStreaming)
-            enable_led(true);
-    }
-#endif
-
-
-    else {
-        ESP_LOGI(TAG, "Unknown command: %s", variable);
-        res = -1;
-    }
-
-    if (res < 0) {
-        return httpd_resp_send_500(req);
-    }
-
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, NULL, 0);
-}
-
-static int print_reg(char * p, sensor_t * s, uint16_t reg, uint32_t mask){
-    return sprintf(p, "\"0x%x\":%u,", reg, s->get_reg(s, reg, mask));
-}
-
-static esp_err_t status_handler(httpd_req_t *req)
-{
-    // 验证认证
-    auth_result_t auth_result = auth_verify(req);
-    if(auth_result != AUTH_SUCCESS) {
-        ESP_LOGW(TAG, "Status handler: authentication failed (%d)", auth_result);
-        return auth_send_401(req);
-    }
-
-    static char json_response[2048];  // 增大缓冲区以容纳SD卡信息
-
-    sensor_t *s = esp_camera_sensor_get();
-    char *p = json_response;
-    *p++ = '{';
-
-    // 添加运行时长信息
-    extern unsigned long getUptimeSeconds();
-    unsigned long uptime = getUptimeSeconds();
-    unsigned long hours = uptime / 3600;
-    unsigned long minutes = (uptime % 3600) / 60;
-    unsigned long seconds = uptime % 60;
-    p += sprintf(p, "\"uptime\":\"%02lu:%02lu:%02lu\",", hours, minutes, seconds);
-
-    if(s->id.PID == OV5640_PID || s->id.PID == OV3660_PID){
-        for(int reg = 0x3400; reg < 0x3406; reg+=2){
-            p+=print_reg(p, s, reg, 0xFFF);//12 bit
-        }
-        p+=print_reg(p, s, 0x3406, 0xFF);
-
-        p+=print_reg(p, s, 0x3500, 0xFFFF0);//16 bit
-        p+=print_reg(p, s, 0x3503, 0xFF);
-        p+=print_reg(p, s, 0x350a, 0x3FF);//10 bit
-        p+=print_reg(p, s, 0x350c, 0xFFFF);//16 bit
-
-        for(int reg = 0x5480; reg <= 0x5490; reg++){
-            p+=print_reg(p, s, reg, 0xFF);
-        }
-
-        for(int reg = 0x5380; reg <= 0x538b; reg++){
-            p+=print_reg(p, s, reg, 0xFF);
-        }
-
-        for(int reg = 0x5580; reg < 0x558a; reg++){
-            p+=print_reg(p, s, reg, 0xFF);
-        }
-        p+=print_reg(p, s, 0x558a, 0x1FF);//9 bit
-    } else if(s->id.PID == OV2640_PID){
-        p+=print_reg(p, s, 0xd3, 0xFF);
-        p+=print_reg(p, s, 0x111, 0xFF);
-        p+=print_reg(p, s, 0x132, 0xFF);
-    }
-
-    p += sprintf(p, "\"xclk\":%u,", s->xclk_freq_hz / 1000000);
-    p += sprintf(p, "\"pixformat\":%u,", s->pixformat);
-    p += sprintf(p, "\"framesize\":%u,", s->status.framesize);
-    p += sprintf(p, "\"quality\":%u,", s->status.quality);
-    p += sprintf(p, "\"brightness\":%d,", s->status.brightness);
-    p += sprintf(p, "\"contrast\":%d,", s->status.contrast);
-    p += sprintf(p, "\"saturation\":%d,", s->status.saturation);
-    p += sprintf(p, "\"sharpness\":%d,", s->status.sharpness);
-    p += sprintf(p, "\"special_effect\":%u,", s->status.special_effect);
-    p += sprintf(p, "\"wb_mode\":%u,", s->status.wb_mode);
-    p += sprintf(p, "\"awb\":%u,", s->status.awb);
-    p += sprintf(p, "\"awb_gain\":%u,", s->status.awb_gain);
-    p += sprintf(p, "\"aec\":%u,", s->status.aec);
-    p += sprintf(p, "\"aec2\":%u,", s->status.aec2);
-    p += sprintf(p, "\"ae_level\":%d,", s->status.ae_level);
-    p += sprintf(p, "\"aec_value\":%u,", s->status.aec_value);
-    p += sprintf(p, "\"agc\":%u,", s->status.agc);
-    p += sprintf(p, "\"agc_gain\":%u,", s->status.agc_gain);
-    p += sprintf(p, "\"gainceiling\":%u,", s->status.gainceiling);
-    p += sprintf(p, "\"bpc\":%u,", s->status.bpc);
-    p += sprintf(p, "\"wpc\":%u,", s->status.wpc);
-    p += sprintf(p, "\"raw_gma\":%u,", s->status.raw_gma);
-    p += sprintf(p, "\"lenc\":%u,", s->status.lenc);
-    p += sprintf(p, "\"hmirror\":%u,", s->status.hmirror);
-    p += sprintf(p, "\"dcw\":%u,", s->status.dcw);
-    p += sprintf(p, "\"colorbar\":%u", s->status.colorbar);
-#ifdef CONFIG_LED_ILLUMINATOR_ENABLED
-    p += sprintf(p, ",\"led_intensity\":%u", led_duty);
-#else
-    p += sprintf(p, ",\"led_intensity\":%d", -1);
-#endif
-
-    // 添加SD卡空间信息（单位：GB，保留2位小数）
-    uint64_t totalSpace = getSDTotalSpaceMB();
-    uint64_t usedSpace = getSDUsedSpaceMB();
-    uint64_t freeSpace = getSDFreeSpaceMB();
-    p += sprintf(p, ",\"sd_total\":%.2f", totalSpace / 100.0);
-    p += sprintf(p, ",\"sd_used\":%.2f", usedSpace / 100.0);
-    p += sprintf(p, ",\"sd_free\":%.2f", freeSpace / 100.0);
-
-    *p++ = '}';
-    *p++ = 0;
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, json_response, strlen(json_response));
-}
-
-static esp_err_t xclk_handler(httpd_req_t *req)
-{
-    char *buf = NULL;
-    char _xclk[32];
-
-    if (parse_get(req, &buf) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    if (httpd_query_key_value(buf, "xclk", _xclk, sizeof(_xclk)) != ESP_OK) {
-        free(buf);
-        httpd_resp_send_404(req);
-        return ESP_FAIL;
-    }
-    free(buf);
-
-    int xclk = atoi(_xclk);
-    ESP_LOGI(TAG, "Set XCLK: %d MHz", xclk);
-
-    sensor_t *s = esp_camera_sensor_get();
-    int res = s->set_xclk(s, LEDC_TIMER_0, xclk);
-    if (res) {
-        return httpd_resp_send_500(req);
-    }
-
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, NULL, 0);
-}
-
-
-static esp_err_t reg_handler(httpd_req_t *req)
-{
-    char *buf = NULL;
-    char _reg[32];
-    char _mask[32];
-    char _val[32];
-
-    if (parse_get(req, &buf) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    if (httpd_query_key_value(buf, "reg", _reg, sizeof(_reg)) != ESP_OK ||
-        httpd_query_key_value(buf, "mask", _mask, sizeof(_mask)) != ESP_OK ||
-        httpd_query_key_value(buf, "val", _val, sizeof(_val)) != ESP_OK) {
-        free(buf);
-        httpd_resp_send_404(req);
-        return ESP_FAIL;
-    }
-    free(buf);
-
-    int reg = atoi(_reg);
-    int mask = atoi(_mask);
-    int val = atoi(_val);
-    ESP_LOGI(TAG, "Set Register: reg: 0x%02x, mask: 0x%02x, value: 0x%02x", reg, mask, val);
-
-    sensor_t *s = esp_camera_sensor_get();
-    int res = s->set_reg(s, reg, mask, val);
-    if (res) {
-        return httpd_resp_send_500(req);
-    }
-
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, NULL, 0);
-}
-
-static esp_err_t greg_handler(httpd_req_t *req)
-{
-    char *buf = NULL;
-    char _reg[32];
-    char _mask[32];
-
-    if (parse_get(req, &buf) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    if (httpd_query_key_value(buf, "reg", _reg, sizeof(_reg)) != ESP_OK ||
-        httpd_query_key_value(buf, "mask", _mask, sizeof(_mask)) != ESP_OK) {
-        free(buf);
-        httpd_resp_send_404(req);
-        return ESP_FAIL;
-    }
-    free(buf);
-
-    int reg = atoi(_reg);
-    int mask = atoi(_mask);
-    sensor_t *s = esp_camera_sensor_get();
-    int res = s->get_reg(s, reg, mask);
-    if (res < 0) {
-        return httpd_resp_send_500(req);
-    }
-    ESP_LOGI(TAG, "Get Register: reg: 0x%02x, mask: 0x%02x, value: 0x%02x", reg, mask, res);
-
-    char buffer[20];
-    const char * val = itoa(res, buffer, 10);
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, val, strlen(val));
-}
-
-static int parse_get_var(char *buf, const char * key, int def)
-{
-    char _int[16];
-    if(httpd_query_key_value(buf, key, _int, sizeof(_int)) != ESP_OK){
-        return def;
-    }
-    return atoi(_int);
-}
-
-static esp_err_t pll_handler(httpd_req_t *req)
-{
-    char *buf = NULL;
-
-    if (parse_get(req, &buf) != ESP_OK) {
-        return ESP_FAIL;
-    }
-
-    int bypass = parse_get_var(buf, "bypass", 0);
-    int mul = parse_get_var(buf, "mul", 0);
-    int sys = parse_get_var(buf, "sys", 0);
-    int root = parse_get_var(buf, "root", 0);
-    int pre = parse_get_var(buf, "pre", 0);
-    int seld5 = parse_get_var(buf, "seld5", 0);
-    int pclken = parse_get_var(buf, "pclken", 0);
-    int pclk = parse_get_var(buf, "pclk", 0);
-    free(buf);
-
-    ESP_LOGI(TAG, "Set Pll: bypass: %d, mul: %d, sys: %d, root: %d, pre: %d, seld5: %d, pclken: %d, pclk: %d", bypass, mul, sys, root, pre, seld5, pclken, pclk);
-    sensor_t *s = esp_camera_sensor_get();
-    int res = s->set_pll(s, bypass, mul, sys, root, pre, seld5, pclken, pclk);
-    if (res) {
-        return httpd_resp_send_500(req);
-    }
-
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, NULL, 0);
-}
-
-static esp_err_t win_handler(httpd_req_t *req)
-{
-    char *buf = NULL;
-
-    if (parse_get(req, &buf) != ESP_OK) {
-        return ESP_FAIL;
-    }
-
-    int startX = parse_get_var(buf, "sx", 0);
-    int startY = parse_get_var(buf, "sy", 0);
-    int endX = parse_get_var(buf, "ex", 0);
-    int endY = parse_get_var(buf, "ey", 0);
-    int offsetX = parse_get_var(buf, "offx", 0);
-    int offsetY = parse_get_var(buf, "offy", 0);
-    int totalX = parse_get_var(buf, "tx", 0);
-    int totalY = parse_get_var(buf, "ty", 0);
-    int outputX = parse_get_var(buf, "ox", 0);
-    int outputY = parse_get_var(buf, "oy", 0);
-    bool scale = parse_get_var(buf, "scale", 0) == 1;
-    bool binning = parse_get_var(buf, "binning", 0) == 1;
-    free(buf);
-
-    ESP_LOGI(TAG, "Set Window: Start: %d %d, End: %d %d, Offset: %d %d, Total: %d %d, Output: %d %d, Scale: %u, Binning: %u", startX, startY, endX, endY, offsetX, offsetY, totalX, totalY, outputX, outputY, scale, binning);
-    sensor_t *s = esp_camera_sensor_get();
-    int res = s->set_res_raw(s, startX, startY, endX, endY, offsetX, offsetY, totalX, totalY, outputX, outputY, scale, binning);
-    if (res) {
-        return httpd_resp_send_500(req);
-    }
-
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, NULL, 0);
-}
-
-static esp_err_t index_handler(httpd_req_t *req){
-    // 验证认证 / Verify authentication
-    auth_result_t auth_result = auth_verify(req);
-    if(auth_result != AUTH_SUCCESS) {
-        ESP_LOGW(TAG, "Index handler: authentication failed (%d)", auth_result);
-        return auth_send_401(req);
-    }
-
-    httpd_resp_set_type(req, "text/html");
-    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
-    // 使用gzip压缩的HTML文件 / Use gzip compressed HTML file
-    return httpd_resp_send(req, (const char *)index_ov2640_html_gz, INDEX_OV2640_HTML_GZ_LEN);
-}
+// ===================================================================
+// Start
+// ===================================================================
 
 void startCameraServer()
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 16;
+    const size_t default_stack = config.stack_size;
+    config.max_uri_handlers = 12;
+    config.close_fn = camera_httpd_close_fn;
+    config.stack_size = 8192;   // auth + command buffers + printf with floats in one handler
 
-    httpd_uri_t index_uri = {
-        .uri = "/",
-        .method = HTTP_GET,
-        .handler = index_handler,
-        .user_ctx = NULL
-    };
+    httpd_uri_t index_uri = {};
+    index_uri.uri = "/";
+    index_uri.method = HTTP_GET;
+    index_uri.handler = index_handler;
 
-    httpd_uri_t status_uri = {
-        .uri = "/status",
-        .method = HTTP_GET,
-        .handler = status_handler,
-        .user_ctx = NULL
-    };
+    httpd_uri_t ws_uri = {};
+    ws_uri.uri = "/ws";
+    ws_uri.method = HTTP_GET;
+    ws_uri.handler = ws_handler;
+    ws_uri.is_websocket = true;
 
-    httpd_uri_t cmd_uri = {
-        .uri = "/control",
-        .method = HTTP_GET,
-        .handler = cmd_handler,
-        .user_ctx = NULL
-    };
+    httpd_uri_t cmd_uri = {};
+    cmd_uri.uri = "/cmd";
+    cmd_uri.method = HTTP_GET;
+    cmd_uri.handler = cmd_handler;
 
-    httpd_uri_t capture_uri = {
-        .uri = "/capture",
-        .method = HTTP_GET,
-        .handler = capture_handler,
-        .user_ctx = NULL
-    };
+    httpd_uri_t capture_uri = {};
+    capture_uri.uri = "/capture";
+    capture_uri.method = HTTP_GET;
+    capture_uri.handler = capture_handler;
 
-    httpd_uri_t stream_uri = {
-        .uri = "/stream",
-        .method = HTTP_GET,
-        .handler = stream_handler,
-        .user_ctx = NULL
-    };
+    httpd_uri_t photo_uri = {};
+    photo_uri.uri = "/photo";
+    photo_uri.method = HTTP_GET;
+    photo_uri.handler = photo_handler;
 
-    httpd_uri_t bmp_uri = {
-        .uri = "/bmp",
-        .method = HTTP_GET,
-        .handler = bmp_handler,
-        .user_ctx = NULL
-    };
+    httpd_uri_t status_uri = {};
+    status_uri.uri = "/status";
+    status_uri.method = HTTP_GET;
+    status_uri.handler = status_handler;
 
-    httpd_uri_t xclk_uri = {
-        .uri = "/xclk",
-        .method = HTTP_GET,
-        .handler = xclk_handler,
-        .user_ctx = NULL
-    };
+    httpd_uri_t control_uri = {};
+    control_uri.uri = "/control";
+    control_uri.method = HTTP_GET;
+    control_uri.handler = control_handler;
 
-    httpd_uri_t reg_uri = {
-        .uri = "/reg",
-        .method = HTTP_GET,
-        .handler = reg_handler,
-        .user_ctx = NULL
-    };
+    httpd_uri_t stream_uri = {};
+    stream_uri.uri = "/stream";
+    stream_uri.method = HTTP_GET;
+    stream_uri.handler = stream_handler;
 
-    httpd_uri_t greg_uri = {
-        .uri = "/greg",
-        .method = HTTP_GET,
-        .handler = greg_handler,
-        .user_ctx = NULL
-    };
-
-    httpd_uri_t pll_uri = {
-        .uri = "/pll",
-        .method = HTTP_GET,
-        .handler = pll_handler,
-        .user_ctx = NULL
-    };
-
-    httpd_uri_t win_uri = {
-        .uri = "/resolution",
-        .method = HTTP_GET,
-        .handler = win_handler,
-        .user_ctx = NULL
-    };
-
-
-
-    ra_filter_init(&ra_filter, 20);
-
+    ws_list_init();
+    control_init(ws_broadcast);
 
     ESP_LOGI(TAG, "Starting web server on port: '%d'", config.server_port);
-    if (httpd_start(&camera_httpd, &config) == ESP_OK)
-    {
+    if (httpd_start(&camera_httpd, &config) == ESP_OK) {
         httpd_register_uri_handler(camera_httpd, &index_uri);
+        httpd_register_uri_handler(camera_httpd, &ws_uri);
         httpd_register_uri_handler(camera_httpd, &cmd_uri);
-        httpd_register_uri_handler(camera_httpd, &status_uri);
         httpd_register_uri_handler(camera_httpd, &capture_uri);
-        httpd_register_uri_handler(camera_httpd, &bmp_uri);
+        httpd_register_uri_handler(camera_httpd, &photo_uri);
+        httpd_register_uri_handler(camera_httpd, &status_uri);
+        httpd_register_uri_handler(camera_httpd, &control_uri);
 
-        httpd_register_uri_handler(camera_httpd, &xclk_uri);
-        httpd_register_uri_handler(camera_httpd, &reg_uri);
-        httpd_register_uri_handler(camera_httpd, &greg_uri);
-        httpd_register_uri_handler(camera_httpd, &pll_uri);
-        httpd_register_uri_handler(camera_httpd, &win_uri);
+        stepper_set_limit_callback(on_stepper_limit);
+        if (xTaskCreate(state_task, "ws_state", 3072, NULL, tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to start the STATE task");
+        }
+    } else {
+        ESP_LOGE(TAG, "Failed to start web server");
     }
 
     config.server_port += 1;
     config.ctrl_port += 1;
+    config.close_fn = NULL;   // default close for the stream server
+    config.stack_size = default_stack;
     ESP_LOGI(TAG, "Starting stream server on port: '%d'", config.server_port);
-    if (httpd_start(&stream_httpd, &config) == ESP_OK)
-    {
+    if (httpd_start(&stream_httpd, &config) == ESP_OK) {
         httpd_register_uri_handler(stream_httpd, &stream_uri);
     }
 }

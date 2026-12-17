@@ -1,74 +1,56 @@
 #!/usr/bin/env python3
 """
-Gzip验证工具 / Gzip Verification Tool
-用于验证gzip压缩数据是否正确
-Used to verify if gzip compressed data is correct
+Check that a header made by compress_html.py decompresses to valid HTML and,
+optionally, that it matches the HTML source (i.e. it was regenerated).
+
+Usage:
+    uv run python tools/verify_gzip.py web_index_html_gz.h [web/index.html]
 """
 
 import gzip
+import re
 import sys
 
-def verify_gzip(header_file):
-    """
-    验证gzip压缩数据
-    Verify gzip compressed data
-    
-    参数 / Parameters:
-        header_file: 头文件路径 / Header file path
-    """
-    
-    # 读取头文件 / Read header file
-    with open(header_file, 'r', encoding='utf-8') as f:
+
+def verify_gzip(header_file, source_file=None):
+    with open(header_file, "r", encoding="utf-8") as f:
         content = f.read()
-    
-    # 提取压缩数据 / Extract compressed data
-    lines = content.split('\n')
-    compressed_data = bytearray()
-    
-    in_array = False
-    for line in lines:
-        if 'const uint8_t index_ov2640_html_gz[]' in line:
-            in_array = True
-            continue
-        if in_array and line.strip() == '};':
-            break
-        if in_array:
-            # 提取十六进制数据 / Extract hex data
-            hex_values = [x.strip() for x in line.split(',') if x.strip() and x.strip().startswith('0x')]
-            for hv in hex_values:
-                compressed_data.append(int(hv, 16))
-    
-    print(f"压缩数据大小 / Compressed data size: {len(compressed_data)} bytes")
-    
-    # 尝试解压 / Try to decompress
-    try:
-        decompressed_data = gzip.decompress(compressed_data)
-        print(f"解压后大小 / Decompressed size: {len(decompressed_data)} bytes")
-        
-        # 检查是否为有效的HTML / Check if valid HTML
-        html_text = decompressed_data.decode('utf-8')
-        if '<!DOCTYPE html>' in html_text or '<html' in html_text:
-            print("✓ 解压成功，数据有效 / Decompression successful, data is valid")
-            
-            # 检查HTML结构 / Check HTML structure
-            if '</html>' in html_text:
-                print("✓ HTML结构完整 / HTML structure is complete")
-            else:
-                print("✗ HTML结构不完整 / HTML structure is incomplete")
-                
-            return True
-        else:
-            print("✗ 解压后的数据不是有效的HTML / Decompressed data is not valid HTML")
-            return False
-            
-    except Exception as e:
-        print(f"✗ 解压失败 / Decompression failed: {e}")
+
+    m = re.search(r"const uint8_t \w+\[\]\s*=\s*\{(.*?)\};", content, re.S)
+    if not m:
+        print("No byte array found")
         return False
+    data = bytes(int(h, 16) for h in re.findall(r"0x([0-9A-Fa-f]{2})", m.group(1)))
+
+    m_len = re.search(r"#define \w+_LEN (\d+)", content)
+    if m_len and int(m_len.group(1)) != len(data):
+        print(f"Length mismatch: _LEN {m_len.group(1)} != array {len(data)}")
+        return False
+
+    try:
+        html = gzip.decompress(data)
+    except Exception as e:  # noqa: BLE001
+        print(f"Decompression failed: {e}")
+        return False
+    print(f"Compressed {len(data)} bytes, decompressed {len(html)} bytes")
+
+    text = html.decode("utf-8")
+    if "<!DOCTYPE html>" not in text or "</html>" not in text:
+        print("Decompressed data is not a complete HTML document")
+        return False
+
+    if source_file:
+        with open(source_file, "rb") as f:
+            if f.read() != html:
+                print(f"Header is out of date: regenerate it from {source_file}")
+                return False
+        print(f"Header matches {source_file}")
+    print("OK")
+    return True
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("使用方法 / Usage: python verify_gzip.py header_file.h")
+        print(__doc__)
         sys.exit(1)
-    
-    header_file = sys.argv[1]
-    verify_gzip(header_file)
+    sys.exit(0 if verify_gzip(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None) else 1)
