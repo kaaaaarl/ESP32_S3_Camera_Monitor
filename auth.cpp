@@ -50,10 +50,17 @@
 #include <time.h>
 #include <esp_log.h>
 #include <esp_random.h>
+#include <esp_timer.h>
 #include <mbedtls/base64.h>
 #include <lwip/sockets.h>
 
 static const char *TAG = "AUTH";
+
+// Monotonic seconds since boot. Session/IP-auth ages must not jump when the
+// wall clock is set later (NTP sync or the TIME command).
+static uint32_t auth_now(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000000);
+}
 
 // 会话数组 / Session array
 static auth_session_t sessions[MAX_SESSIONS];
@@ -182,7 +189,7 @@ static auth_session_t *find_or_create_session(const char *client_ip) {
     for(int i = 0; i < MAX_SESSIONS; i++) {
         if(sessions[i].active && strcmp(sessions[i].client_ip, client_ip) == 0) {
             // 更新最后访问时间
-            uint32_t current_time = time(NULL);
+            uint32_t current_time = auth_now();
             sessions[i].last_access_time = current_time;
             ESP_LOGI(TAG, "Reusing existing session: %s, IP: %s", sessions[i].session_id, client_ip);
             return &sessions[i];
@@ -213,7 +220,7 @@ static auth_session_t *create_session(const char *client_ip) {
             sessions[i].client_ip[sizeof(sessions[i].client_ip) - 1] = '\0';
             
             // 设置时间
-            uint32_t current_time = time(NULL);
+            uint32_t current_time = auth_now();
             sessions[i].create_time = current_time;
             sessions[i].last_access_time = current_time;
             
@@ -323,8 +330,11 @@ auth_result_t auth_verify_basic(httpd_req_t *req) {
     }
     
     // 设置会话Cookie（只在创建新会话时设置）
-    char cookie_header[256];
-    snprintf(cookie_header, sizeof(cookie_header), "session_id=%s; Max-Age=%d; Path=/; HttpOnly; SameSite=Lax", 
+    // httpd_resp_set_hdr() keeps only the pointer until the response is sent,
+    // so the value must outlive this function: one buffer per session slot.
+    static char cookie_headers[MAX_SESSIONS][112];
+    char *cookie_header = cookie_headers[session - sessions];
+    snprintf(cookie_header, sizeof(cookie_headers[0]), "session_id=%s; Max-Age=%d; Path=/; HttpOnly; SameSite=Lax",
              session->session_id, SESSION_EXPIRE_TIME);
     httpd_resp_set_hdr(req, "Set-Cookie", cookie_header);
     
@@ -378,7 +388,7 @@ auth_result_t auth_verify_session(httpd_req_t *req) {
     }
     
     // 检查会话是否过期
-    uint32_t current_time = time(NULL);
+    uint32_t current_time = auth_now();
     if(current_time - session->last_access_time > SESSION_EXPIRE_TIME) {
         ESP_LOGW(TAG, "Session expired: %s", session_id_end);
         delete_session(session);
@@ -477,7 +487,7 @@ esp_err_t auth_send_401(httpd_req_t *req) {
  */
 uint32_t auth_cleanup_expired_sessions(void) {
     uint32_t cleaned_count = 0;
-    uint32_t current_time = time(NULL);
+    uint32_t current_time = auth_now();
     
     for(int i = 0; i < MAX_SESSIONS; i++) {
         if(sessions[i].active) {
@@ -557,7 +567,7 @@ auth_result_t auth_verify_ip(httpd_req_t *req) {
     }
     
     // 检查IP授权是否过期
-    uint32_t current_time = time(NULL);
+    uint32_t current_time = auth_now();
     if(current_time - ip_auth->auth_time > IP_AUTH_EXPIRE_TIME) {
         ESP_LOGW(TAG, "IP authorization expired for: %s", client_ip);
         ip_auth->active = false;
@@ -579,7 +589,7 @@ bool auth_add_ip_auth(const char *client_ip) {
     ip_auth_t *existing = find_ip_auth(client_ip);
     if(existing) {
         // 更新现有授权
-        uint32_t current_time = time(NULL);
+        uint32_t current_time = auth_now();
         existing->auth_time = current_time;
         existing->last_access_time = current_time;
         ESP_LOGI(TAG, "Updated IP authorization for: %s", client_ip);
@@ -594,7 +604,7 @@ bool auth_add_ip_auth(const char *client_ip) {
             ip_auth_list[i].client_ip[sizeof(ip_auth_list[i].client_ip) - 1] = '\0';
             
             // 设置时间
-            uint32_t current_time = time(NULL);
+            uint32_t current_time = auth_now();
             ip_auth_list[i].auth_time = current_time;
             ip_auth_list[i].last_access_time = current_time;
             
@@ -615,7 +625,7 @@ bool auth_add_ip_auth(const char *client_ip) {
  */
 uint32_t auth_cleanup_expired_ip_auth(void) {
     uint32_t cleaned_count = 0;
-    uint32_t current_time = time(NULL);
+    uint32_t current_time = auth_now();
     
     for(int i = 0; i < MAX_SESSIONS; i++) {
         if(ip_auth_list[i].active) {

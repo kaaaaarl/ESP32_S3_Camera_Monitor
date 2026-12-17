@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000">
+<title>Pan/Tilt Cam</title>
+<!--
+  Pan/tilt camera web app. Source of web_index_html_gz.h:
+    uv run python tools/compress_html.py web/index.html web_index_html_gz.h
+  Protocol: docs/PROTOCOL.md. No external resources (works in hotspot mode).
+-->
+<style>
+:root{--H:100vh;--osd:#ffae1a;--btn:rgba(25,25,25,.6)}
+@supports (height:100dvh){:root{--H:100dvh}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#eee;
+  font:14px/1.3 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none}
+
+/* 4:3 picture box, as large as fits, centred. The OSD lives inside it. */
+#pic{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  width:min(100vw,calc(var(--H)*4/3));height:min(var(--H),75vw)}
+#v{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none}
+#flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .3s}
+#flash.on{opacity:.75;transition:none}
+
+/* Digicam-style on-screen display */
+.osd{position:absolute;pointer-events:none;white-space:pre;color:var(--osd);
+  font:700 clamp(13px,3.4vmin,24px)/1.2 "DejaVu Sans Mono",Menlo,Consolas,"Courier New",monospace;
+  letter-spacing:.08em;text-shadow:0 0 2px #000,1px 1px 1px #000,-1px -1px 1px #000,1px -1px 1px #000,-1px 1px 1px #000}
+#dt{right:3%;bottom:3%}
+#ang{left:3%;top:3%}
+#ang i{display:inline-block;width:.6em;height:.6em;margin-right:.5em;border-radius:50%;background:#e33;
+  box-shadow:0 0 2px #000;vertical-align:.05em}
+#ang.ok i{background:#3d3}
+#ang.wait i{background:#fb2;animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:.15}}
+#toast{left:50%;top:16%;transform:translateX(-50%);padding:.25em .7em;border-radius:.4em;
+  background:rgba(0,0,0,.55);color:#fff;font-size:clamp(12px,2.8vmin,18px);opacity:0;transition:opacity .4s}
+#toast.on{opacity:1}
+
+/* Controls (positioned in the viewport, outside the picture where possible) */
+button{font:inherit;color:#fff;background:var(--btn);border:1px solid rgba(255,255,255,.35);
+  border-radius:7px;cursor:pointer;padding:0}
+button:active{background:rgba(255,255,255,.35)}
+#joy{position:fixed;left:max(4vmin,env(safe-area-inset-left));bottom:max(4vmin,env(safe-area-inset-bottom));
+  width:clamp(110px,34vmin,180px);height:clamp(110px,34vmin,180px);border-radius:50%;
+  background:rgba(255,255,255,.08);border:2px solid rgba(255,255,255,.4);touch-action:none}
+#knob{position:absolute;left:29%;top:29%;width:42%;height:42%;border-radius:50%;pointer-events:none;
+  background:rgba(255,255,255,.6);box-shadow:0 1px 5px #000}
+#shot{position:fixed;right:max(4vmin,env(safe-area-inset-right));top:50%;transform:translateY(-50%);
+  width:clamp(64px,19vmin,92px);height:clamp(64px,19vmin,92px);border-radius:50%;
+  border:4px solid #fff;background:rgba(255,255,255,.2)}
+@media (orientation:portrait){
+  #shot{top:auto;transform:none;bottom:calc(max(4vmin,env(safe-area-inset-bottom)) + clamp(23px,7.5vmin,44px))}
+}
+#bar{position:fixed;right:max(3vmin,env(safe-area-inset-right));top:max(3vmin,env(safe-area-inset-top));
+  display:grid;grid-template-columns:auto auto;gap:6px}
+#bar button{min-width:56px;height:36px;font-size:12px;font-weight:600;letter-spacing:.05em}
+#menu{position:fixed;right:max(3vmin,env(safe-area-inset-right));top:calc(max(3vmin,env(safe-area-inset-top)) + 86px);
+  display:none;padding:.6em .9em;border:1px solid #555;border-radius:8px;background:rgba(20,20,20,.92);line-height:2.2}
+#menu.on{display:block}
+#menu button{padding:.2em .8em}
+#menu a{color:#9cf}
+#menu small{color:#999}
+</style>
+</head>
+<body>
+<div id="pic">
+  <img id="v" alt="">
+  <div id="flash"></div>
+  <div id="ang" class="osd wait"><i></i><span id="angt">Y ---.-°  P ---.-°</span></div>
+  <div id="dt" class="osd"></div>
+  <div id="toast" class="osd"></div>
+</div>
+
+<div id="joy" title="Drag to move (arrow keys / WASD)"><div id="knob"></div></div>
+<button id="shot" title="Take photo (Space)" aria-label="Take photo"></button>
+<div id="bar">
+  <button id="bHome" title="Move to 0 / 0">HOME</button>
+  <button id="bZero" title="Current position becomes 0 / 0">ZERO</button>
+  <button id="bRel" title="Release the motor coils">REL</button>
+  <button id="bMenu" title="Options" aria-label="Options">&#9776;</button>
+</div>
+<div id="menu">
+  <label><input type="checkbox" id="autoDl"> Auto-download photos from remote</label><br>
+  <button id="bFull">Fullscreen</button>
+  <a id="ota" href="#" target="_blank" rel="noopener">Firmware update</a><br>
+  <small>Firmware <span id="ver">?</span></small>
+</div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const HOST = location.hostname;
+const JOY_HZ = 15;
+
+// ---------------------------------------------------------------- helpers
+function toast(text) {
+  const t = $('toast');
+  t.textContent = text;
+  t.classList.add('on');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove('on'), 2500);
+}
+const pad = (n, w) => String(n).padStart(w || 2, '0');
+const fmtAngle = a => (a < 0 ? '-' : '+') + pad(Math.abs(a).toFixed(1), 5) + '°';
+
+// Radial deadzone, rescaled so movement starts smoothly at the edge of it.
+function deadzone(x, y, dz) {
+  const m = Math.hypot(x, y);
+  if (m < dz) return [0, 0];
+  const s = Math.min(1, (m - dz) / (1 - dz)) / m;
+  return [Math.round(x * s * 100) / 100, Math.round(y * s * 100) / 100];
+}
+
+// ---------------------------------------------------------------- stream
+const video = $('v');
+function startStream() {
+  video.style.visibility = '';
+  video.src = location.protocol + '//' + HOST + ':81/stream?t=' + Date.now();
+}
+video.onerror = () => {   // hide the broken-image icon, retry
+  video.style.visibility = 'hidden';
+  clearTimeout(startStream.timer);
+  startStream.timer = setTimeout(startStream, 2000);
+};
+startStream();
+
+// ---------------------------------------------------------------- WebSocket
+let ws = null, up = false, wasDown = false, backoff = 500, fails = 0;
+let lastRx = 0, openedAt = 0, timeSent = false;
+let clockOff = null;   // board clock - browser clock in ms, null = board clock not set
+
+function setConn(state) { $('ang').className = 'osd ' + state; }
+
+function connect() {
+  const w = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws = w;
+  openedAt = lastRx = Date.now();
+  setConn('wait');
+  w.onmessage = e => {
+    if (ws !== w) return;
+    lastRx = Date.now();
+    onLine(String(e.data).trim());
+  };
+  w.onclose = () => { if (ws === w) lost(); };
+}
+
+function lost() {
+  ws = null;
+  if (up) { wasDown = true; toast('Connection lost'); }
+  else if (++fails >= 3) { fails = 0; checkLogin(); }
+  up = false;
+  setConn('wait');
+  setTimeout(connect, backoff);
+  backoff = Math.min(backoff * 2, 5000);
+}
+
+// Abandon a dead/stuck socket without waiting for the close handshake.
+function drop() {
+  const w = ws;
+  if (!w) return;
+  w.onclose = w.onmessage = null;
+  try { w.close(); } catch (e) { /* ignore */ }
+  lost();
+}
+
+// The board closes /ws right away when not logged in: reload to get the login dialog.
+function checkLogin() {
+  fetch('/cmd?c=PING', { cache: 'no-store' })
+    .then(r => { if (r.status === 401) location.reload(); })
+    .catch(() => {});
+}
+
+function send(line) {
+  if (!ws || !up || ws.readyState !== 1) return false;
+  ws.send(line);
+  return true;
+}
+
+function onLine(line) {
+  const a = line.split(' ');
+  switch (a[0]) {
+    case 'HELLO':
+      up = true; backoff = 500; fails = 0; timeSent = false;
+      setConn('ok');
+      $('ver').textContent = a[1] || '?';
+      if (wasDown) {   // the board may have rebooted: photo ids start again
+        wasDown = false; myPhotos.clear(); fetched.clear(); startStream(); toast('Connected');
+      }
+      break;
+    case 'STATE': {
+      $('angt').textContent = 'Y' + fmtAngle(+a[1]) + '  P' + fmtAngle(+a[2]);
+      const t = +a[5];
+      if (t > 0) {
+        // STATE has whole seconds: keep the largest offset seen (max filter),
+        // restart when the board clock jumps.
+        const off = t * 1000 - Date.now();
+        clockOff = (clockOff === null || Math.abs(off - clockOff) > 2000) ? off : Math.max(clockOff, off);
+      } else {
+        clockOff = null;
+        if (!timeSent) timeSent = send('TIME ' + Math.floor(Date.now() / 1000));
+      }
+      break;
+    }
+    case 'PHOTO': onPhoto(+a[1], a[2]); break;
+    case 'LIMIT': toast(a[1] + ' limit (' + a[2] + ')'); break;
+    case 'OK': if (a[1] === 'PHOTO') myPhotos.add(+a[2]); break;
+    case 'ERR': toast('Error: ' + a.slice(1).join(' ')); break;
+  }
+}
+
+// ---------------------------------------------------------------- photos
+const myPhotos = new Set();    // ids requested by this page
+const fetched = new Set();     // "id_ts" already downloaded
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } },
+};
+let autoDl = store.get('autoDl') !== '0';
+$('autoDl').checked = autoDl;
+$('autoDl').onchange = e => { autoDl = e.target.checked; store.set('autoDl', autoDl ? '1' : '0'); };
+
+function flash() {
+  const f = $('flash');
+  f.classList.add('on');
+  setTimeout(() => f.classList.remove('on'), 60);
+}
+
+function shoot() {
+  flash();
+  if (!send('PHOTO')) download('/capture', null);   // fallback without WebSocket
+}
+
+function onPhoto(id, ts) {
+  const key = id + '_' + ts;
+  const mine = myPhotos.delete(id);
+  if (fetched.has(key) || !(mine || autoDl)) return;
+  fetched.add(key);
+  download('/photo?id=' + id, 'IMG_' + ts + '.jpg');
+}
+
+// fetch -> blob -> <a download>: saves the file on Android Chrome and desktop.
+function download(url, name) {
+  fetch(url, { cache: 'no-store' })
+    .then(r => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (!name) {
+        const m = /filename="?([^";]+)/.exec(r.headers.get('Content-Disposition') || '');
+        name = m ? m[1] : 'IMG.jpg';
+      }
+      return r.blob();
+    })
+    .then(blob => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      toast('Saved ' + name);
+    })
+    .catch(e => toast('Photo failed: ' + e.message));
+}
+
+// ---------------------------------------------------------------- buttons
+function onClick(id, fn) {
+  $(id).addEventListener('click', e => { fn(); e.currentTarget.blur(); });
+}
+onClick('shot', shoot);
+onClick('bHome', () => send('HOME') || toast('Not connected'));
+onClick('bZero', () => { if (confirm('Make the current position 0 / 0?')) send('ZERO') || toast('Not connected'); });
+onClick('bRel', () => send('RELEASE') || toast('Not connected'));
+onClick('bMenu', () => $('menu').classList.toggle('on'));
+onClick('bFull', () => {
+  const d = document.documentElement;
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (d.requestFullscreen) d.requestFullscreen().catch(() => {});
+});
+$('ota').href = 'http://' + HOST + ':8080/update';
+
+// ---------------------------------------------------------------- joystick
+const joy = $('joy'), knob = $('knob');
+let joyId = null, joyX = 0, joyY = 0;
+
+function joyMove(e) {
+  const r = joy.getBoundingClientRect(), R = r.width / 2;
+  let x = (e.clientX - r.left - R) / R, y = (e.clientY - r.top - R) / R;
+  const m = Math.hypot(x, y);
+  if (m > 1) { x /= m; y /= m; }
+  knob.style.transform = 'translate(' + (x * R * 0.58) + 'px,' + (y * R * 0.58) + 'px)';
+  [joyX, joyY] = deadzone(x, -y, 0.1);   // screen up = pitch up
+}
+function joyEnd(e) {
+  if (e && e.pointerId !== joyId) return;
+  joyId = null; joyX = joyY = 0;
+  knob.style.transform = '';
+}
+joy.addEventListener('pointerdown', e => {
+  if (joyId !== null) return;          // ignore further fingers
+  joyId = e.pointerId;
+  joy.setPointerCapture(joyId);
+  joyMove(e);
+  e.preventDefault();
+});
+joy.addEventListener('pointermove', e => { if (e.pointerId === joyId) joyMove(e); });
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => joy.addEventListener(t, joyEnd));
+
+// ---------------------------------------------------------------- keyboard
+const KEYS = {
+  ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0],
+  ArrowUp: [0, 1], KeyW: [0, 1], ArrowDown: [0, -1], KeyS: [0, -1],
+};
+const keys = new Set();
+let fast = false;
+addEventListener('keydown', e => {
+  fast = e.shiftKey;
+  if (KEYS[e.code]) { keys.add(e.code); e.preventDefault(); }
+  else if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) shoot(); }
+});
+addEventListener('keyup', e => { fast = e.shiftKey; keys.delete(e.code); });
+addEventListener('blur', () => keys.clear());
+document.addEventListener('visibilitychange', () => { if (document.hidden) { keys.clear(); joyEnd(); } });
+
+function keyVector() {
+  let x = 0, y = 0;
+  keys.forEach(k => { x += KEYS[k][0]; y += KEYS[k][1]; });
+  const s = fast ? 1 : 0.6;   // Shift = full speed
+  return [Math.max(-1, Math.min(1, x)) * s, Math.max(-1, Math.min(1, y)) * s];
+}
+
+// ---------------------------------------------------------------- gamepad
+let padBtn = false;
+function padVector() {
+  let pads = [];
+  try { pads = navigator.getGamepads ? navigator.getGamepads() : []; } catch (e) { /* insecure context */ }
+  for (const g of pads) {
+    if (!g) continue;
+    const b = !!(g.buttons[0] && g.buttons[0].pressed);
+    if (b && !padBtn) shoot();       // A / cross = photo
+    padBtn = b;
+    return deadzone(g.axes[0] || 0, -(g.axes[1] || 0), 0.15);
+  }
+  return [0, 0];
+}
+
+// ---------------------------------------------------------------- main loop
+let joySent = false;   // last JOY sent was non-zero
+let shownSec = -1;
+
+function tick() {
+  // Input priority: touch joystick, gamepad, keyboard
+  let v = joyId !== null ? [joyX, joyY] : [0, 0];
+  const p = padVector();
+  if (joyId === null && (p[0] || p[1])) v = p;
+  if (!v[0] && !v[1] && keys.size) v = keyVector();
+  if (document.hidden) v = [0, 0];
+
+  if (v[0] || v[1]) {
+    joySent = send('JOY ' + v[0].toFixed(2) + ' ' + v[1].toFixed(2)) || joySent;
+  } else if (joySent) {
+    joySent = !send('JOY 0 0');
+  }
+
+  // Watchdog: STATE arrives at least once a second
+  const now = Date.now();
+  if (ws && ((up && now - lastRx > 4000) || (!up && now - openedAt > 6000))) drop();
+
+  // Date/time OSD: board clock when set, else browser clock
+  const d = new Date(now + (clockOff || 0));
+  if (d.getSeconds() !== shownSec) {
+    shownSec = d.getSeconds();
+    $('dt').textContent = d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate()) + ' ' +
+      pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+}
+
+connect();
+setInterval(tick, Math.round(1000 / JOY_HZ));
+</script>
+</body>
+</html>
