@@ -18,6 +18,8 @@
                 13. WS2812B LED状态指示 / WS2812B LED status indication
   Auther      : Zhu Wenqian
   Modification: 2026-02-04
+  Fork changes : 2026-12 stepper pan/tilt (28BYJ-48), WebSocket control,
+                 home Wi-Fi + hotspot, config.h / secrets.h
   
   代码来源 / Code Source:
   - 基于Freenove ESP32-S3 Camera Example修改 / Modified from Freenove ESP32-S3 Camera Example
@@ -33,80 +35,100 @@
 **********************************************************************/
 #include "esp_camera.h"
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include <time.h>
+#include "config.h"
 #include "sd_read_write.h"
 #include "auth.h"
-#include "servo_control.h"
+#include "stepper_control.h"
 #include "ota_server.h"
 #include "led_control.h"
 
-// =================== / ===================
-// Select camera model / 选择摄像头型号 / 选择摄像头型号
-// =================== / ===================
-//#define CAMERA_MODEL_WROVER_KIT // Has PSRAM / 有PSRAM
-//#define CAMERA_MODEL_ESP_EYE // Has PSRAM / 有PSRAM
+// Camera model: the diymore ESP32-S3-WROOM CAM uses the ESP32-S3-EYE pinout.
 #define CAMERA_MODEL_ESP32S3_EYE // Has PSRAM / 有PSRAM
-//#define CAMERA_MODEL_M5STACK_PSRAM // Has PSRAM / 有PSRAM
-//#define CAMERA_MODEL_M5STACK_V2_PSRAM // M5Camera version B Has PSRAM / M5Camera版本B有PSRAM
-//#define CAMERA_MODEL_M5STACK_WIDE // Has PSRAM / 有PSRAM
-//#define CAMERA_MODEL_M5STACK_ESP32CAM // No PSRAM / 无PSRAM
-//#define CAMERA_MODEL_M5STACK_UNITCAM // No PSRAM / 无PSRAM
-//#define CAMERA_MODEL_AI_THINKER // Has PSRAM / 有PSRAM
-//#define CAMERA_MODEL_TTGO_T_JOURNAL // No PSRAM / 无PSRAM
-// ** Espressif Internal Boards / Espressif内部开发板 **
-//#define CAMERA_MODEL_ESP32_CAM_BOARD
-//#define CAMERA_MODEL_ESP32S2_CAM_BOARD
-//#define CAMERA_MODEL_ESP32S3_CAM_LCD
-
 #include "camera_pins.h"
 
-// =================== / ===========================
-// Enter your WiFi credentials / 输入WiFi凭证 / 输入WiFi凭证
-// =================== / ===========================
-const char* ssid     = "zhuline";
-const char* password = "zhu8437547";
-
-// 运行时长统计 / Uptime counter / Uptime counter
+// 运行时长统计 / Uptime counter
 unsigned long startTime = 0;
 
-void startCameraServer();
+// true when the board runs its own hotspot (AP mode or STA fallback)
+bool g_apMode = false;
 
-// 视频录制任务 / Video recording task / Video recording task / Video recording task
+void startCameraServer();
 void videoRecordTask(void *pvParameters);
 
-// 获取运行时长（秒）/ Get uptime in seconds/ Get uptime in seconds
+// 获取运行时长（秒）/ Get uptime in seconds
 unsigned long getUptimeSeconds() {
   return (millis() - startTime) / 1000;
+}
+
+// Start the own hotspot. Clients reach the board at http://192.168.4.1
+static void startHotspot() {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD, AP_CHANNEL, 0, AP_MAX_CLIENTS);
+  g_apMode = true;
+  Serial.printf("[WiFi] Hotspot '%s' started, IP %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+}
+
+// Join home Wi-Fi; fall back to the hotspot if it is not reachable.
+static void startNetwork() {
+#if NET_MODE == NET_MODE_AP
+  startHotspot();
+#else
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(MDNS_HOSTNAME);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.setSleep(false);
+  Serial.printf("[WiFi] Connecting to '%s'", WIFI_SSID);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_CONNECT_TIMEOUT_MS) {
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[WiFi] Connected, IP %s\n", WiFi.localIP().toString().c_str());
+  } else {
+#if WIFI_AP_FALLBACK
+    Serial.println("[WiFi] Home Wi-Fi not reachable, falling back to hotspot");
+    startHotspot();
+#else
+    Serial.println("[WiFi] Home Wi-Fi not reachable, will keep retrying in background");
+    WiFi.setAutoReconnect(true);
+#endif
+  }
+#endif
+  WiFi.setSleep(false);
+  if (MDNS.begin(MDNS_HOSTNAME)) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.printf("[mDNS] http://%s.local\n", MDNS_HOSTNAME);
+  }
 }
 
 void setup() {
   Serial.begin(115200);
   Serial.setDebugOutput(true);
   Serial.println();
+  Serial.printf("ESP32-S3 pan/tilt camera, firmware %s\n", FIRMWARE_VERSION);
 
-  // 初始化LED / Initialize LED / Initialize LED
-  Serial.println("Initializing LED... / 初始化LED...");
+  // 初始化LED / Initialize LED
   led_init();
-  
-  // 设置LED为初始化慢闪状态 / Set LED to initialization slow flash status
   led_set_status(LED_INIT_SLOW_FLASH);
 
-  // 初始化认证模块 / Initialize authentication module / Initialize authentication module
+  // 初始化认证模块 / Initialize authentication module
   if(!auth_init()) {
     Serial.println("Failed to initialize auth module / 认证模块初始化失败");
-  } else {
-    Serial.println("Auth module initialized / 认证模块已初始化");
   }
 
-  // 初始化云台舵机 / Initialize pan-tilt servos / Initialize pan-tilt servos
-  Serial.println("Initializing pan-tilt servos... / 初始化云台舵机...");
-  if(servo_init()) {
-    Serial.println("Pan-tilt servos initialized / 云台舵机初始化完成");
+  // Stepper pan/tilt (coils start released, position 0 = power-on position)
+  if(stepper_init()) {
+    Serial.println("Steppers initialized / 步进电机初始化完成");
   } else {
-    Serial.println("Failed to initialize pan-tilt servos / 云台舵机初始化失败");
+    Serial.println("Failed to initialize steppers / 步进电机初始化失败");
   }
 
-  // 记录启动时间 / Record start time / Record start time
+  // 记录启动时间 / Record start time
   startTime = millis();
 
   camera_config_t config;
@@ -124,12 +146,12 @@ void setup() {
   config.pin_pclk = PCLK_GPIO_NUM;
   config.pin_vsync = VSYNC_GPIO_NUM;
   config.pin_href = HREF_GPIO_NUM;
-  config.pin_sscb_sda = SIOD_GPIO_NUM;
-  config.pin_sscb_scl = SIOC_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
-  config.frame_size = FRAMESIZE_XGA;
+  config.frame_size = CAMERA_FRAMESIZE;
   config.pixel_format = PIXFORMAT_JPEG; // for streaming / 用于流媒体 / 用于流媒体
   config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
   config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -141,7 +163,7 @@ void setup() {
   // 如果有PSRAM，使用SVGA分辨率和更高的JPEG质量
   // 以获得更大的预分配帧缓冲区。
   if(psramFound()){
-    config.jpeg_quality = 10;
+    config.jpeg_quality = CAMERA_JPEG_QUALITY;
     config.fb_count = 2;
     config.grab_mode = CAMERA_GRAB_LATEST;
   } else {
@@ -170,78 +192,44 @@ void setup() {
   s->set_brightness(s, 1); // up the brightness just a bit / 稍微提高亮度 / 稍微提高亮度
   s->set_saturation(s, 0); // lower the saturation / 降低饱和度 / 降低饱和度
   
-  WiFi.begin(ssid, password);
-  WiFi.setSleep(false);
+  startNetwork();
 
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println("");
-  Serial.println("WiFi connected / WiFi已连接");
+  // Time: Germany by default (config.h). SNTP syncs in the background; no blocking wait,
+  // so the board also starts without internet (hotspot mode). Clients can push their
+  // clock with the TIME command.
+  configTzTime(TIMEZONE, NTP_SERVER_1, NTP_SERVER_2);
 
-  // 配置NTP时间同步 / Configure NTP time synchronization / Configure NTP time synchronization
-  Serial.println("Configuring NTP time... / 配置NTP时间...");
-  configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov");
-  Serial.print("Waiting for NTP time sync: / 等待NTP时间同步: ");
-  time_t now = time(nullptr);
-  while (now < 8 * 3600 * 2) {
-    delay(500);
-    Serial.print(".");
-    now = time(nullptr);
-  }
-  Serial.println("");
-  struct tm timeinfo;
-  localtime_r(&now, &timeinfo);
-  Serial.printf("Current time: %04d-%02d-%02d %02d:%02d:%02d\n",
-                timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
-                timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
-
-  // 初始化SD卡 / Initialize SD card / Initialize SD card
+#if ENABLE_SD_CARD
   Serial.println("Initializing SD card... / 初始化SD卡...");
   if(!sdmmcInit()){
     Serial.println("SD card initialization failed / SD卡初始化失败");
-    // 设置LED为SD卡错误状态 / Set LED to SD card error status
     led_set_status(LED_SD_ERROR);
   } else {
-    Serial.println("SD card initialized successfully / SD卡初始化成功");
+    initPhotoDir();
+    int cleanedFiles = cleanInvalidVideoFiles();
+    if(cleanedFiles > 0){
+      Serial.printf("Cleaned up %d invalid video file(s)\n", cleanedFiles);
+    }
   }
-  
-  // 初始化照片保存目录 / Initialize photo save directory / Initialize photo save directory
-  initPhotoDir();
+#endif
 
-  // 清理无效视频文件（大小为0KB的视频）/ Clean up invalid video files (0KB video files) / Clean up invalid video files (0KB video files)
-  Serial.println("Cleaning up invalid video files... / 清理无效视频文件...");
-  int cleanedFiles = cleanInvalidVideoFiles();
-  if(cleanedFiles > 0){
-    Serial.printf("Cleaned up %d invalid video file(s)\n", cleanedFiles);
-    Serial.printf("清理了 %d 个无效视频文件\n", cleanedFiles);
-  } else if(cleanedFiles == 0){
-    Serial.println("No invalid video files found / 未发现无效视频文件");
-  } else {
-    Serial.println("Failed to clean up invalid video files / 清理无效视频文件失败");
-  }
-
-  // 启动视频录制（启动时自动开始录制）/ Start video recording (auto-start on boot)/ Start video recording (auto-start on boot)
-  Serial.println("Starting video recording... / 启动视频录制...");
+#if ENABLE_SD_CARD && ENABLE_VIDEO_RECORDING
   if(startVideoRecording(20, 1024, 768)){
-    Serial.println("Video recording started successfully / 视频录制启动成功");
-    
-    // 创建视频录制任务 / Create video recording task / Create video recording task
+    Serial.println("Video recording started / 视频录制启动成功");
     int *fpsParam = (int*)malloc(sizeof(int));
     *fpsParam = 20;
     xTaskCreate(videoRecordTask, "video_record", 4096, fpsParam, 5, NULL);
-  } else {
-    Serial.println("Failed to start video recording / 视频录制启动失败");
   }
+#endif
 
   startCameraServer();
 
-  Serial.print("Camera Ready! Use 'http://");
-  Serial.print(WiFi.localIP());
-  Serial.println("' to connect / 摄像头就绪！使用 'http://");
-  Serial.print(WiFi.localIP());
-  Serial.println("' 连接");
+#if ENABLE_OTA
+  ota_init();
+#endif
+
+  IPAddress ip = g_apMode ? WiFi.softAPIP() : WiFi.localIP();
+  Serial.printf("Camera Ready! Open http://%s or http://%s.local\n", ip.toString().c_str(), MDNS_HOSTNAME);
 }
 
 // 视频录制任务 / Video recording task / Video recording task / Video recording task
@@ -279,17 +267,15 @@ void videoRecordTask(void *pvParameters) {
 }
 
 void loop() {
-  // Do nothing. Everything is done in another task by the web server / 什么都不做。所有工作都由Web服务器在另一个任务中完成
-  // 什么都不做。所有工作都由Web服务器在另一个任务中完成
-  delay(10000);
-  
-  // 每小时清理一次过期会话（3600秒 = 1小时）/ Clean up expired sessions every hour (3600s = 1 hour)/ Clean up expired sessions every hour (3600s = 1 hour)
+  delay(1000);
+
+  // 每小时清理一次过期会话 / Clean up expired sessions every hour
   static unsigned long last_cleanup = 0;
   unsigned long current_time = millis();
-  if(current_time - last_cleanup >= 3600000) { // 3600000毫秒 = 1小时 / 3600000ms = 1 hour / 3600000ms = 1 hour
+  if(current_time - last_cleanup >= 3600000) {
     uint32_t cleaned = auth_cleanup_expired_sessions();
     if(cleaned > 0) {
-      Serial.printf("Cleaned up %u expired sessions / 清理了 %u 个过期会话\n", cleaned);
+      Serial.printf("Cleaned up %u expired sessions\n", cleaned);
     }
     last_cleanup = current_time;
   }

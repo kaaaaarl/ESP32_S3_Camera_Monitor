@@ -1,0 +1,19 @@
+[project]
+name = "esp32-s3-camera-monitor-tools"
+version = "0.1.0"
+description = "Build tooling and hardware test script for the ESP32-S3 stepper pan/tilt camera"
+requires-python = ">=3.11"
+dependencies = [
+    "pyserial>=3.5",
+    "requests>=2.31",
+    "websocket-client>=1.7",
+]
+
+[dependency-groups]
+dev = [
+    "platformio>=6.1.15",
+    "pytest>=8.0",
+]
+
+[tool.uv]
+package = false

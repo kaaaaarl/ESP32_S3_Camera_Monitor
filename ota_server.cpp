@@ -166,6 +166,7 @@ static esp_err_t ota_handler(httpd_req_t *req) {
 void ota_init(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = OTA_PORT;
+    config.ctrl_port = 32770;   // 32768/32769 are used by the camera (80) and stream (81) servers
     config.max_open_sockets = 5;
     config.max_uri_handlers = 10;
     config.stack_size = 8192;
@@ -173,7 +174,7 @@ void ota_init(void) {
     // 启动OTA HTTP服务器 / Start OTA HTTP server
     if(httpd_start(&ota_httpd, &config) == ESP_OK) {
         Serial.println("OTA server started / OTA服务器已启动");
-        Serial.printf("OTA server port: %d / OTA服务器端口: %d\n", OTA_PORT);
+        Serial.printf("OTA server port: %d / OTA服务器端口: %d\n", OTA_PORT, OTA_PORT);
         
         // 注册OTA升级处理程序 / Register OTA upgrade handler
         httpd_uri_t ota_uri = {

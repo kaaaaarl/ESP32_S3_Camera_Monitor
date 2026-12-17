@@ -57,8 +57,8 @@ extern "C" {
 #define IP_AUTH_EXPIRE_TIME (60 * 60 * 24 * 14)
 
 // 用户名和密码 / Username and password
-#define AUTH_USERNAME "admin"
-#define AUTH_PASSWORD "password123"
+// AUTH_USERNAME / AUTH_PASSWORD come from secrets.h via config.h
+#include "config.h"
 
 // 认证结果 / Authentication result
 typedef enum {

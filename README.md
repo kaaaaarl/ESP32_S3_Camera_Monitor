@@ -2,6 +2,46 @@
 
 A network video monitoring system based on ESP32-S3-CAM, supporting real-time video streaming, photo capture, video recording, and more.
 
+## Stepper pan/tilt fork
+
+This fork replaces the SG-90 servo mount with two 28BYJ-48 steppers (ULN2003 boards) and adds
+joystick + photo control from the browser, the phone or an ESP32-C3 remote.
+
+- Board: diymore ESP32-S3-WROOM CAM (ESP32-S3-N16R8: 16 MB flash, 8 MB octal PSRAM), OV2640
+- Gearing: yaw 3:1, pitch 6:1 planetary, on top of the 28BYJ-48 (4096 half-steps/rev)
+- Settings: [`config.h`](config.h) (pins, gears, limits, time zone, feature switches)
+- Control protocol: [`docs/PROTOCOL.md`](docs/PROTOCOL.md), web app scope: [`docs/WEBAPP_FEATURES.md`](docs/WEBAPP_FEATURES.md)
+
+### Wiring
+
+| ULN2003 | Yaw motor | Pitch motor |
+|---|---|---|
+| IN1 | GPIO1 | GPIO47 |
+| IN2 | GPIO2 | GPIO21 |
+| IN3 | GPIO42 | GPIO14 |
+| IN4 | GPIO41 | GPIO3 |
+
+Power the ULN2003 boards from a separate 5 V supply (>= 1 A for both motors) and connect its
+ground to the ESP32 GND. GPIO43/44 stay free for the TTL (CH340) USB port.
+
+### Build and flash
+
+1. Copy `secrets.h.example` to `secrets.h` and enter your Wi-Fi and login. `secrets.h` is git-ignored.
+2. Install [uv](https://docs.astral.sh/uv/), then in the repo folder:
+
+```
+uv sync
+uv run pio run                 # build
+uv run pio run -t upload       # flash via the TTL USB port (CH340)
+uv run pio device monitor      # serial log
+```
+
+PlatformIO's toolchain and build output can live on another drive: set the environment
+variables `PLATFORMIO_CORE_DIR` and `PLATFORMIO_WORKSPACE_DIR`.
+
+Then open `http://pantilt-cam.local` (or the IP from the serial log). If the home Wi-Fi is not
+reachable the board opens its own hotspot (`AP_SSID` in `secrets.h`) at `http://192.168.4.1`.
+
 ## ⚠️ License Declaration
 
 **This project is licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported License (CC BY-NC-SA 3.0)**

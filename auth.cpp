@@ -407,6 +407,10 @@ auth_result_t auth_verify_session(httpd_req_t *req) {
  * @brief 验证认证（Basic、会话或IP授权）
  */
 auth_result_t auth_verify(httpd_req_t *req) {
+#if !ENABLE_AUTH
+    (void)req;
+    return AUTH_SUCCESS;
+#endif
     // 优先检查会话 / Check session first
     auth_result_t session_result = auth_verify_session(req);
     if(session_result == AUTH_SUCCESS) {
