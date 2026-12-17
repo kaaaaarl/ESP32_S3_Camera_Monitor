@@ -42,6 +42,24 @@ variables `PLATFORMIO_CORE_DIR` and `PLATFORMIO_WORKSPACE_DIR`.
 Then open `http://pantilt-cam.local` (or the IP from the serial log). If the home Wi-Fi is not
 reachable the board opens its own hotspot (`AP_SSID` in `secrets.h`) at `http://192.168.4.1`.
 
+### Testing
+
+`tools/board_test.py` checks a running board against [`docs/PROTOCOL.md`](docs/PROTOCOL.md):
+HTTP, `/capture`, the MJPEG stream, WebSocket and `/cmd`, clock, `PHOTO`, and the motion
+commands (jog, JOY timeout, GOTO/HOME, limits; it ends with `HOME` + `RELEASE`). Login defaults
+to `AUTH_USERNAME`/`AUTH_PASSWORD` from `secrets.h`.
+
+```
+uv run python tools/board_test.py                       # all checks, host pantilt-cam.local
+uv run python tools/board_test.py --host 192.168.178.106 --no-move
+uv run python tools/board_test.py --serial COM4         # also reset + check the boot log, use its IP
+uv run python tools/board_test.py --only ws,goto -v     # selected checks, print protocol lines
+uv run pytest -q                                        # offline tests of the script's parsers
+```
+
+Exit code 1 if any check fails. If `pantilt-cam.local` does not resolve (mDNS on Windows), pass
+`--host <ip>` or `--serial COMx`.
+
 ## ⚠️ License Declaration
 
 **This project is licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported License (CC BY-NC-SA 3.0)**
