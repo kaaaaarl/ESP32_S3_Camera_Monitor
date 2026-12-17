@@ -23,6 +23,7 @@ joystick + photo control from the browser, the phone or an ESP32-C3 remote.
 
 Power the ULN2003 boards from a separate 5 V supply (>= 1 A for both motors) and connect its
 ground to the ESP32 GND. GPIO43/44 stay free for the TTL (CH340) USB port.
+Full cabling plan with header positions: [`docs/WIRING.md`](docs/WIRING.md).
 
 ### Build and flash
 
