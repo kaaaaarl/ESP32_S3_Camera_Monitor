@@ -62,6 +62,11 @@ uv run pytest -q                                        # offline tests of the s
 Exit code 1 if any check fails. If `pantilt-cam.local` does not resolve (mDNS on Windows), pass
 `--host <ip>` or `--serial COMx`.
 
+`tools/jog_gui.py` is a small tkinter window for jogging the joints by hand:
+`uv run python tools/jog_gui.py [--host 192.168.178.106]`. Hold `Yaw ±` / `Pitch ±` (or the arrow
+keys) to move one axis at the slider speed; release stops. It also has STOP (Esc), HOME, RELEASE,
+GOTO and shows the live joint angles. `--selftest` only connects and prints one `STATE`.
+
 ## ⚠️ License Declaration
 
 **This project is licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported License (CC BY-NC-SA 3.0)**
