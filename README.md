@@ -10,6 +10,7 @@ joystick + photo control from the browser, the phone or an ESP32-C3 remote.
 - Board: diymore ESP32-S3-WROOM CAM (ESP32-S3-N16R8: 16 MB flash, 8 MB octal PSRAM), OV2640
 - Gearing: yaw 3:1, pitch 6:1 planetary, on top of the 28BYJ-48 (4096 half-steps/rev)
 - Settings: [`config.h`](config.h) (pins, gears, limits, time zone, feature switches)
+- Development setup and project state (handoff): [`docs/HANDOFF.md`](docs/HANDOFF.md)
 - Control protocol: [`docs/PROTOCOL.md`](docs/PROTOCOL.md), web app scope: [`docs/WEBAPP_FEATURES.md`](docs/WEBAPP_FEATURES.md)
 
 ### Wiring
