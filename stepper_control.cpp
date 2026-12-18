@@ -53,6 +53,7 @@
 
 #include <Arduino.h>
 #include <AccelStepper.h>
+#include <Preferences.h>
 #include <math.h>
 
 #include "freertos/FreeRTOS.h"
@@ -78,6 +79,8 @@ constexpr uint32_t      kTaskStack   = 4096;
 constexpr BaseType_t    kTaskCore    = 1;
 constexpr UBaseType_t   kQueueLen    = 16;
 constexpr TickType_t    kSendTimeout = pdMS_TO_TICKS(5);
+constexpr const char   *kPrefsNs     = "pantilt";
+constexpr const char   *kPrefsMotors = "motors";
 
 // AccelStepper that remembers when it last stepped, so the task knows when
 // the next step is due (AccelStepper keeps _lastStepTime private).
@@ -133,7 +136,7 @@ struct Axis {
 
 Axis s_axis[AXIS_COUNT];
 
-enum CmdType : uint8_t { CMD_JOG, CMD_GOTO, CMD_STOP, CMD_HALT, CMD_ZERO, CMD_RELEASE, CMD_HOLD };
+enum CmdType : uint8_t { CMD_JOG, CMD_GOTO, CMD_STOP, CMD_HALT, CMD_ZERO, CMD_RELEASE, CMD_HOLD, CMD_ENABLE };
 
 struct Cmd {
     CmdType type;
@@ -146,6 +149,8 @@ struct Cmd {
 QueueHandle_t      s_queue = nullptr;
 TaskHandle_t       s_task  = nullptr;
 volatile stepper_limit_cb_t s_limitCb = nullptr;
+volatile bool      s_enabled     = true;   // API view (set by stepper_set_enabled)
+bool               s_taskEnabled = true;   // stepper task view (CMD_ENABLE)
 
 portMUX_TYPE       s_snapMux = portMUX_INITIALIZER_UNLOCKED;
 stepper_state_t    s_snap[AXIS_COUNT];
@@ -232,6 +237,9 @@ void applyHalt(Axis &a) {
 }
 
 void applyCommand(const Cmd &c, uint32_t nowMs) {
+    if (c.type == CMD_ENABLE) s_taskEnabled = c.flag;
+    // Motors off: drop anything that would move or energise them.
+    if (!s_taskEnabled && (c.type == CMD_JOG || c.type == CMD_GOTO)) return;
     for (int i = 0; i < AXIS_COUNT; i++) {
         Axis &a = s_axis[i];
         switch (c.type) {
@@ -264,13 +272,23 @@ void applyCommand(const Cmd &c, uint32_t nowMs) {
         case CMD_HOLD:
             if (axisSelected(c.axis, i)) {
                 a.hold = c.flag;
-                if (a.hold && !a.powered && !a.m->isRunning()) {
+                if (a.hold && s_taskEnabled && !a.powered && !a.m->isRunning()) {
                     a.m->energize();       // hold now, not only after the next move
                     a.powered = true;
                 }
                 if (!a.hold) {             // release delay counts from now
                     a.idleValid = false;
                 }
+            }
+            break;
+        case CMD_ENABLE:
+            if (!c.flag) {             // off: stop at once, coils off
+                applyHalt(a);
+                a.m->disableOutputs();
+                a.powered = false;
+            } else if (a.hold && !a.powered) {
+                a.m->energize();
+                a.powered = true;
             }
             break;
         }
@@ -471,6 +489,16 @@ void initAxis(Axis &a, AxisStepper *m, float gear, bool invert, float minDeg, fl
 bool stepper_init(void) {
     if (s_task) return true;
 
+    {
+        Preferences prefs;
+        bool en = MOTORS_ENABLED_DEFAULT != 0;
+        if (prefs.begin(kPrefsNs, false)) {   // read-write: creates the namespace on first boot (no NOT_FOUND error)
+            en = prefs.getBool(kPrefsMotors, en);
+            prefs.end();
+        }
+        s_enabled = s_taskEnabled = en;
+    }
+
     initAxis(s_axis[AXIS_YAW], &s_yawMotor, YAW_GEAR_RATIO, YAW_INVERT != 0,
              YAW_MIN_DEG, YAW_MAX_DEG, YAW_HOLD_WHEN_IDLE != 0);
     initAxis(s_axis[AXIS_PITCH], &s_pitchMotor, PITCH_GEAR_RATIO, PITCH_INVERT != 0,
@@ -492,16 +520,17 @@ bool stepper_init(void) {
     }
 
     Serial.printf("[Stepper] yaw IN1-4=%d,%d,%d,%d %.2f steps/deg%s | pitch IN1-4=%d,%d,%d,%d %.2f steps/deg%s | "
-                  "max %.0f hs/s, accel %.0f hs/s^2, coils released\n",
+                  "max %.0f hs/s, accel %.0f hs/s^2, coils released, motors %s\n",
                   YAW_PIN_IN1, YAW_PIN_IN2, YAW_PIN_IN3, YAW_PIN_IN4,
                   (double)fabsf(s_axis[AXIS_YAW].stepsPerDeg), YAW_INVERT ? " (inv)" : "",
                   PITCH_PIN_IN1, PITCH_PIN_IN2, PITCH_PIN_IN3, PITCH_PIN_IN4,
                   (double)fabsf(s_axis[AXIS_PITCH].stepsPerDeg), PITCH_INVERT ? " (inv)" : "",
-                  (double)STEPPER_MAX_SPEED, (double)STEPPER_ACCEL);
+                  (double)STEPPER_MAX_SPEED, (double)STEPPER_ACCEL, s_enabled ? "ON" : "OFF");
     return true;
 }
 
 void stepper_jog(float yaw, float pitch) {
+    if (!s_enabled) return;
     Cmd c = makeCmd(CMD_JOG);
     c.use[AXIS_YAW]   = c.use[AXIS_PITCH] = true;
     c.v[AXIS_YAW]     = yaw;
@@ -510,6 +539,7 @@ void stepper_jog(float yaw, float pitch) {
 }
 
 bool stepper_goto_deg(float yaw_deg, float pitch_deg) {
+    if (!s_enabled) return false;
     if (isnan(yaw_deg) || isnan(pitch_deg)) return false;
     Cmd c = makeCmd(CMD_GOTO);
     c.use[AXIS_YAW]   = c.use[AXIS_PITCH] = true;
@@ -519,6 +549,7 @@ bool stepper_goto_deg(float yaw_deg, float pitch_deg) {
 }
 
 bool stepper_goto_axis_deg(stepper_axis_t axis, float deg) {
+    if (!s_enabled) return false;
     if (!validAxis(axis) || isnan(deg)) return false;
     Cmd c = makeCmd(CMD_GOTO);
     c.use[axis] = true;
@@ -559,6 +590,22 @@ bool stepper_is_moving(void) {
     for (int i = 0; i < AXIS_COUNT; i++) moving = moving || s_snap[i].moving;
     portEXIT_CRITICAL(&s_snapMux);
     return moving;
+}
+
+void stepper_set_enabled(bool enabled) {
+    if (enabled == s_enabled) return;
+    s_enabled = enabled;
+    post(makeCmd(CMD_ENABLE, AXIS_ALL, enabled));
+    Preferences prefs;
+    if (prefs.begin(kPrefsNs, false)) {
+        prefs.putBool(kPrefsMotors, enabled);
+        prefs.end();
+    }
+    Serial.printf("[Stepper] motors %s\n", enabled ? "ON" : "OFF");
+}
+
+bool stepper_is_enabled(void) {
+    return s_enabled;
 }
 
 void stepper_set_limit_callback(stepper_limit_cb_t cb) {

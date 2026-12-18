@@ -98,6 +98,10 @@
 #define PITCH_HOLD_WHEN_IDLE      0
 #define STEPPER_RELEASE_DELAY_MS  300
 
+// Motors on/off at first boot. Afterwards the setting from the web app
+// (MOTORS command) is stored in flash (NVS) and survives reboots.
+#define MOTORS_ENABLED_DEFAULT    1
+
 // Joystick safety: stop jogging if no JOY update arrives within this time
 #define JOY_TIMEOUT_MS            500
 

@@ -56,6 +56,9 @@ int control_exec(const char *line, char *reply, size_t reply_len);
 size_t control_format_state(char *buf, size_t len);
 
 /** "LIMIT <yaw|pitch> <min|max>"; returns the length. */
+// "MOTORS <0|1>" event line (motors on/off).
+size_t control_format_motors(char *buf, size_t len);
+
 size_t control_format_limit(char *buf, size_t len, stepper_axis_t axis, bool at_max);
 
 /** Unix seconds, 0 while the clock is not set. */

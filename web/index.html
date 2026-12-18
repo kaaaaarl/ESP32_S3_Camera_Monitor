@@ -56,21 +56,36 @@ button:active{background:rgba(255,255,255,.35)}
   #shot{top:auto;transform:none;bottom:calc(max(4vmin,env(safe-area-inset-bottom)) + clamp(23px,7.5vmin,44px))}
 }
 #bar{position:fixed;right:max(3vmin,env(safe-area-inset-right));top:max(3vmin,env(safe-area-inset-top));
-  display:grid;grid-template-columns:auto auto;gap:6px}
+  display:grid;grid-template-columns:auto auto auto;gap:6px}
 #bar button{min-width:56px;height:36px;font-size:12px;font-weight:600;letter-spacing:.05em}
-#menu{position:fixed;right:max(3vmin,env(safe-area-inset-right));top:calc(max(3vmin,env(safe-area-inset-top)) + 86px);
-  display:none;padding:.6em .9em;border:1px solid #555;border-radius:8px;background:rgba(20,20,20,.92);line-height:2.2}
-#menu.on{display:block}
-#menu button{padding:.2em .8em}
-#menu a{color:#9cf}
-#menu small{color:#999}
+#bar .wide{grid-column:span 2}
+#bar button.open{background:rgba(255,255,255,.3)}
+.panel{position:fixed;right:max(3vmin,env(safe-area-inset-right));top:calc(max(3vmin,env(safe-area-inset-top)) + 86px);
+  display:none;padding:.6em .9em;border:1px solid #555;border-radius:8px;background:rgba(20,20,20,.92);line-height:2.2;
+  max-width:min(320px,90vw)}
+.panel.on{display:block}
+.panel button{padding:.2em .8em}
+.panel a{color:#9cf}
+.panel small{color:#999;display:block;line-height:1.4}
+.panel h3{margin:0 0 .2em;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#ccc}
+.sw{display:flex;align-items:center;gap:.6em;cursor:pointer}
+.sw input{appearance:none;-webkit-appearance:none;margin:0;width:2.8em;height:1.5em;border-radius:.75em;
+  background:#555;position:relative;cursor:pointer;transition:background .2s;flex:none}
+.sw input::after{content:'';position:absolute;left:.2em;top:.2em;width:1.1em;height:1.1em;border-radius:50%;
+  background:#fff;transition:left .2s}
+.sw input:checked{background:#2a2}
+.sw input:checked::after{left:1.5em}
+#mo{display:none;color:#f55}
+body.moff #mo{display:inline}
+body.moff #joy,body.moff #bHome,body.moff #bZero,body.moff #bRel{opacity:.3;pointer-events:none}
 </style>
 </head>
 <body>
 <div id="pic">
   <img id="v" alt="">
   <div id="flash"></div>
-  <div id="ang" class="osd wait"><i></i><span id="angt">Y ---.-°  P ---.-°</span></div>
+  <div id="ang" class="osd wait"><i></i><span id="angt">Y ---.-°  P ---.-°</span><span id="mo">
+MOTORS OFF</span></div>
   <div id="dt" class="osd"></div>
   <div id="toast" class="osd"></div>
 </div>
@@ -81,9 +96,16 @@ button:active{background:rgba(255,255,255,.35)}
   <button id="bHome" title="Move to 0 / 0">HOME</button>
   <button id="bZero" title="Current position becomes 0 / 0">ZERO</button>
   <button id="bRel" title="Release the motor coils">REL</button>
+  <button id="bMot" class="wide" title="Motor setup">MOTOR &#9662;</button>
   <button id="bMenu" title="Options" aria-label="Options">&#9776;</button>
 </div>
-<div id="menu">
+<div id="mset" class="panel">
+  <h3>Motor setup</h3>
+  <label class="sw"><input type="checkbox" id="motEn"> Motors <b id="motTxt">?</b></label>
+  <small>Off: both motors stop at once, coils are released and the joystick is disabled.
+  Saved on the board.</small>
+</div>
+<div id="menu" class="panel">
   <label><input type="checkbox" id="autoDl"> Auto-download photos from remote</label><br>
   <button id="bFull">Fullscreen</button>
   <a id="ota" href="#" target="_blank" rel="noopener">Firmware update</a><br>
@@ -207,10 +229,30 @@ function onLine(line) {
     }
     case 'PHOTO': onPhoto(+a[1], a[2]); break;
     case 'LIMIT': toast(a[1] + ' limit (' + a[2] + ')'); break;
-    case 'OK': if (a[1] === 'PHOTO') myPhotos.add(+a[2]); break;
+    case 'MOTORS': setMotors(a[1] === '1'); break;
+    case 'OK':
+      if (a[1] === 'PHOTO') myPhotos.add(+a[2]);
+      else if (a[1] === 'MOTORS') setMotors(a[2] === '1');
+      break;
     case 'ERR': toast('Error: ' + a.slice(1).join(' ')); break;
   }
 }
+
+// ---------------------------------------------------------------- motor setup
+let motorsOn = null;   // null = unknown (not connected yet)
+function setMotors(on) {
+  motorsOn = on;
+  $('motEn').checked = on;
+  $('motTxt').textContent = on ? 'ON' : 'OFF';
+  document.body.classList.toggle('moff', !on);
+}
+$('motEn').onchange = e => {
+  const want = e.target.checked;
+  if (!send('MOTORS ' + (want ? 1 : 0))) {
+    toast('Not connected');
+    e.target.checked = !!motorsOn;
+  }
+};
 
 // ---------------------------------------------------------------- photos
 const myPhotos = new Set();    // ids requested by this page
@@ -274,7 +316,15 @@ onClick('shot', shoot);
 onClick('bHome', () => send('HOME') || toast('Not connected'));
 onClick('bZero', () => { if (confirm('Make the current position 0 / 0?')) send('ZERO') || toast('Not connected'); });
 onClick('bRel', () => send('RELEASE') || toast('Not connected'));
-onClick('bMenu', () => $('menu').classList.toggle('on'));
+function togglePanel(id, btn) {
+  ['mset', 'menu'].forEach(p => {
+    const on = p === id && !$(p).classList.contains('on');
+    $(p).classList.toggle('on', on);
+  });
+  ['bMot', 'bMenu'].forEach(b => $(b).classList.toggle('open', b === btn && $(id).classList.contains('on')));
+}
+onClick('bMot', () => togglePanel('mset', 'bMot'));
+onClick('bMenu', () => togglePanel('menu', 'bMenu'));
 onClick('bFull', () => {
   const d = document.documentElement;
   if (document.fullscreenElement) document.exitFullscreen();
@@ -357,7 +407,7 @@ function tick() {
   const p = padVector();
   if (joyId === null && (p[0] || p[1])) v = p;
   if (!v[0] && !v[1] && keys.size) v = keyVector();
-  if (document.hidden) v = [0, 0];
+  if (document.hidden || motorsOn === false) v = [0, 0];
 
   if (v[0] || v[1]) {
     joySent = send('JOY ' + v[0].toFixed(2) + ' ' + v[1].toFixed(2)) || joySent;

@@ -413,6 +413,10 @@ static esp_err_t ws_handler(httpd_req_t *req)
             control_format_state(line, sizeof(line));
             ret = ws_send_text(req, line);
         }
+        if (ret == ESP_OK) {
+            control_format_motors(line, sizeof(line));
+            ret = ws_send_text(req, line);
+        }
         return ret;   // on error the session is closed -> close_fn removes fd
     }
 
@@ -547,11 +551,11 @@ static esp_err_t status_handler(httpd_req_t *req)
 
     int n = snprintf(json, sizeof(json),
                      "{\"version\":\"%s\",\"uptime\":\"%02lu:%02lu:%02lu\",\"time\":%lu,"
-                     "\"ws_clients\":%d,\"yaw\":%.1f,\"pitch\":%.1f,\"moving\":%d,\"powered\":%d",
+                     "\"ws_clients\":%d,\"yaw\":%.1f,\"pitch\":%.1f,\"moving\":%d,\"powered\":%d,\"motors\":%d",
                      FIRMWARE_VERSION, uptime / 3600, (uptime % 3600) / 60, uptime % 60,
                      (unsigned long)control_unix_time(), ws_client_count(),
                      y.deg, p.deg, (y.moving ? 1 : 0) | (p.moving ? 2 : 0),
-                     (y.powered ? 1 : 0) | (p.powered ? 2 : 0));
+                     (y.powered ? 1 : 0) | (p.powered ? 2 : 0), stepper_is_enabled() ? 1 : 0);
     sensor_t *s = esp_camera_sensor_get();
     if (s && n > 0 && (size_t)n < sizeof(json)) {
         n += snprintf(json + n, sizeof(json) - n,

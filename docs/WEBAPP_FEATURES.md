@@ -18,6 +18,7 @@ uv run python tools/verify_gzip.py web_index_html_gz.h web/index.html
 - [x] Photo button: takes a photo and downloads it to the phone/PC as `IMG_<YYYYMMDD_HHMMSS>.jpg`
 - [x] Photos taken from the ESP32-C3 remote are downloaded too (on `PHOTO` events, optional toggle)
 - [x] Home / Zero / Release buttons
+- [x] "Motor setup" dropdown (MOTOR button): motors on/off; joystick and HOME/ZERO/REL greyed out while off
 - [x] Keyboard control on PC (arrow keys / WASD = jog, Shift = full speed, Space = photo)
 - [x] Physical gamepad via the browser Gamepad API (left stick = jog, A = photo)
 - [x] Connection indicator (WebSocket connected / reconnecting), auto-reconnect

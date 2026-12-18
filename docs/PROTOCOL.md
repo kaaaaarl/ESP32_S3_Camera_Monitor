@@ -66,6 +66,7 @@ successful Basic login also authorizes the client IP for 14 days (that is how th
 | `STOP` | Decelerate both axes | `OK STOP` |
 | `ZERO` | Current position becomes 0 / 0 | `OK ZERO` |
 | `RELEASE` | De-energise the coils (ignored while moving) | `OK RELEASE` |
+| `MOTORS [0\|1]` | Motors on/off (web app "Motor setup"). Without argument: query. Off = both axes halt at once, coils released, `JOY` is ignored and `GOTO`/`HOME` reply `ERR GOTO motors_off` / `ERR HOME motors_off`. Saved in flash, survives reboots. A change is broadcast as a `MOTORS` event. | `OK MOTORS <0\|1>` |
 | `HOLD <0\|1>` | Keep coils energised when idle (both axes) | `OK HOLD <0\|1>` |
 | `PHOTO` | Take a photo and keep it in RAM | `OK PHOTO <id>`, then the `PHOTO` event; `ERR PHOTO camera\|nomem\|busy` |
 | `TIME <unix_seconds>` | Set the board clock (used when there is no NTP, e.g. hotspot mode). Must be ≥ 1704067200 (2024-01-01), else `ERR TIME range`. | `OK TIME` |
@@ -78,6 +79,7 @@ successful Basic login also authorizes the client IP for 14 days (that is how th
 | `HELLO <version>` | Sent once right after the WebSocket connects, followed by one `STATE` |
 | `STATE <yaw_deg> <pitch_deg> <moving> <powered> <unix_seconds>` | Position report. `moving`/`powered` are bit masks (bit 0 = yaw, bit 1 = pitch). `unix_seconds` is 0 while the clock is not set (before 2024). Sent at 10 Hz while moving, 1 Hz when idle, and at once when a move starts or ends. Angles with one decimal. |
 | `PHOTO <id> <YYYYMMDD_HHMMSS>` | A photo was taken (by any client, e.g. the remote). Clients that want it download `/photo?id=<id>`; the web app saves it as `IMG_<YYYYMMDD_HHMMSS>.jpg`. Timestamp in board local time (`TIMEZONE` in `config.h`), `00000000_000000` while the clock is not set. |
+| `MOTORS <0\|1>` | Motors on/off. Sent after `HELLO`/`STATE` on connect and to all clients when it changes. |
 | `LIMIT <axis> <min\|max>` | An axis hit a soft limit while jogging (`axis` = `yaw` or `pitch`) |
 
 At most 5 WebSocket clients at a time; a further client is closed with code `1013`.

@@ -128,7 +128,7 @@ def parse_state(line: str) -> State | None:
         return None
 
 
-EVENT_NAMES = {"HELLO", "STATE", "PHOTO", "LIMIT"}
+EVENT_NAMES = {"HELLO", "STATE", "PHOTO", "LIMIT", "MOTORS"}
 
 
 def classify(line: str) -> str:

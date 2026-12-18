@@ -71,6 +71,14 @@ void stepper_set_hold(stepper_axis_t axis, bool hold);
 /** Snapshot of one axis. */
 void stepper_get_state(stepper_axis_t axis, stepper_state_t *out);
 
+/**
+ * Motors on/off. Off: both axes halt at once, coils are released and
+ * jog/goto requests are ignored (goto returns false). The setting is saved
+ * in NVS and restored by stepper_init() (default MOTORS_ENABLED_DEFAULT).
+ */
+void stepper_set_enabled(bool enabled);
+bool stepper_is_enabled(void);
+
 /** True if any axis is moving. */
 bool stepper_is_moving(void);
 

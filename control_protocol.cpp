@@ -101,6 +101,12 @@ size_t control_format_state(char *buf, size_t len)
     return (n < 0) ? 0 : ((size_t)n >= len ? len - 1 : (size_t)n);
 }
 
+size_t control_format_motors(char *buf, size_t len)
+{
+    int n = snprintf(buf, len, "MOTORS %d", stepper_is_enabled() ? 1 : 0);
+    return (n < 0) ? 0 : ((size_t)n >= len ? len - 1 : (size_t)n);
+}
+
 size_t control_format_limit(char *buf, size_t len, stepper_axis_t axis, bool at_max)
 {
     int n = snprintf(buf, len, "LIMIT %s %s",
@@ -307,6 +313,10 @@ int control_exec(const char *line, char *reply, size_t reply_len)
         stepper_get_state(AXIS_PITCH, &sp);
         y = clampf(y, sy.min_deg, sy.max_deg);
         p = clampf(p, sp.min_deg, sp.max_deg);
+        if (!stepper_is_enabled()) {
+            snprintf(reply, reply_len, "ERR GOTO motors_off");
+            return 0;
+        }
         if (!stepper_goto_deg(y, p)) {
             snprintf(reply, reply_len, "ERR GOTO failed");
             return 0;
@@ -315,6 +325,10 @@ int control_exec(const char *line, char *reply, size_t reply_len)
         return 0;
     }
     if (IS("HOME", 1)) {
+        if (!stepper_is_enabled()) {
+            snprintf(reply, reply_len, "ERR HOME motors_off");
+            return 0;
+        }
         snprintf(reply, reply_len, "%s", stepper_goto_deg(0.0f, 0.0f) ? "OK HOME" : "ERR HOME failed");
         return 0;
     }
@@ -381,6 +395,24 @@ int control_exec(const char *line, char *reply, size_t reply_len)
         }
         ESP_LOGI(TAG, "Clock set to %lld", v);
         snprintf(reply, reply_len, "OK TIME");
+        return 0;
+    }
+    if (strcmp(cmd, "MOTORS") == 0 && (argc == 1 || argc == 2)) {
+        if (argc == 2) {
+            if (strcmp(argv[1], "0") != 0 && strcmp(argv[1], "1") != 0) {
+                snprintf(reply, reply_len, "ERR MOTORS value");
+                return 0;
+            }
+            bool en = argv[1][0] == '1';
+            bool changed = en != stepper_is_enabled();
+            stepper_set_enabled(en);
+            if (changed && s_sink) {
+                char ev[CONTROL_REPLY_MAX];
+                control_format_motors(ev, sizeof(ev));
+                s_sink(ev);
+            }
+        }
+        snprintf(reply, reply_len, "OK MOTORS %d", stepper_is_enabled() ? 1 : 0);
         return 0;
     }
     if (IS("STATUS", 1)) {
