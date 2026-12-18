@@ -76,6 +76,10 @@ button:active{background:rgba(255,255,255,.35)}
 .sw input:checked{background:#2a2}
 .sw input:checked::after{left:1.5em}
 #mo{display:none;color:#f55}
+#rs .off{opacity:.25}
+#rs.weak{color:#f55}
+#camerr{left:50%;top:50%;transform:translate(-50%,-50%);display:none;text-align:center;color:#f55}
+body.nocam #camerr{display:block}
 body.moff #mo{display:inline}
 body.moff #joy,body.moff #bHome,body.moff #bZero,body.moff #bRel{opacity:.3;pointer-events:none}
 </style>
@@ -84,10 +88,12 @@ body.moff #joy,body.moff #bHome,body.moff #bZero,body.moff #bRel{opacity:.3;poin
 <div id="pic">
   <img id="v" alt="">
   <div id="flash"></div>
-  <div id="ang" class="osd wait"><i></i><span id="angt">Y ---.-°  P ---.-°</span><span id="mo">
+  <div id="ang" class="osd wait"><i></i><span id="angt">Y ---.-°  P ---.-°</span>  <span id="rs"></span><span id="mo">
 MOTORS OFF</span></div>
   <div id="dt" class="osd"></div>
   <div id="toast" class="osd"></div>
+  <div id="camerr" class="osd">NO CAMERA
+<small>check the camera ribbon cable</small></div>
 </div>
 
 <div id="joy" title="Drag to move (arrow keys / WASD)"><div id="knob"></div></div>
@@ -230,6 +236,7 @@ function onLine(line) {
     case 'PHOTO': onPhoto(+a[1], a[2]); break;
     case 'LIMIT': toast(a[1] + ' limit (' + a[2] + ')'); break;
     case 'MOTORS': setMotors(a[1] === '1'); break;
+    case 'SYS': setSys(+a[1], a[2], a[3] === '1'); break;
     case 'OK':
       if (a[1] === 'PHOTO') myPhotos.add(+a[2]);
       else if (a[1] === 'MOTORS') setMotors(a[2] === '1');
@@ -253,6 +260,26 @@ $('motEn').onchange = e => {
     e.target.checked = !!motorsOn;
   }
 };
+
+// ---------------------------------------------------------------- Wi-Fi signal, camera status
+let camOk = true;
+function setSys(rssi, mode, cam) {
+  const rs = $('rs');
+  if (mode === 'ap') {
+    rs.className = '';
+    rs.textContent = 'AP';
+  } else {
+    // 4 bars: >= -55 / -65 / -75 / -85 dBm
+    const n = rssi === 0 ? 0 : [-55, -65, -75, -85].filter(t => rssi >= t).length;
+    rs.className = n <= 1 ? 'weak' : '';
+    rs.innerHTML = '\u2582\u2584\u2586\u2588'.split('')
+      .map((c, i) => i < n ? c : '<span class="off">' + c + '</span>').join('') +
+      (rssi ? ' ' + rssi + 'dBm' : '');
+  }
+  if (cam && !camOk) startStream();      // camera came back (after a reboot)
+  camOk = cam;
+  document.body.classList.toggle('nocam', !cam);
+}
 
 // ---------------------------------------------------------------- photos
 const myPhotos = new Set();    // ids requested by this page

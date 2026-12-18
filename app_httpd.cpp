@@ -76,6 +76,7 @@ static const char *TAG = "httpd";
 #define STATE_PERIOD_MOVING_US  100000   // 10 Hz
 #define STATE_PERIOD_IDLE_US   1000000   // 1 Hz
 #define STATE_TASK_TICK_MS          50
+#define SYS_PERIOD_US          5000000   // SYS (Wi-Fi signal, camera) every 5 s
 
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char *_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -283,6 +284,7 @@ static void state_task(void *arg)
     (void)arg;
     TickType_t wake = xTaskGetTickCount();
     int64_t last_state = 0;
+    int64_t last_sys = 0;
     bool was_moving = false;
     char line[CONTROL_REPLY_MAX];
 
@@ -310,6 +312,11 @@ static void state_task(void *arg)
             last_state = now;
         }
         was_moving = moving;
+        if (now - last_sys >= SYS_PERIOD_US) {
+            control_format_sys(line, sizeof(line));
+            ws_broadcast(line);
+            last_sys = now;
+        }
     }
 }
 
@@ -417,6 +424,10 @@ static esp_err_t ws_handler(httpd_req_t *req)
             control_format_motors(line, sizeof(line));
             ret = ws_send_text(req, line);
         }
+        if (ret == ESP_OK) {
+            control_format_sys(line, sizeof(line));
+            ret = ws_send_text(req, line);
+        }
         return ret;   // on error the session is closed -> close_fn removes fd
     }
 
@@ -493,6 +504,11 @@ static esp_err_t capture_handler(httpd_req_t *req)
     if (!authorized(req, "/capture")) {
         return auth_send_401(req);
     }
+    if (!control_camera_ok()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "text/plain");
+        return httpd_resp_sendstr(req, "camera not available");
+    }
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb || fb->format != PIXFORMAT_JPEG) {
         ESP_LOGE(TAG, "Camera capture failed");
@@ -536,6 +552,8 @@ static esp_err_t photo_handler(httpd_req_t *req)
     return res;
 }
 
+extern bool g_apMode;   // ESP32_S3_Camera_Monitor.ino
+
 static esp_err_t status_handler(httpd_req_t *req)
 {
     if (!authorized(req, "/status")) {
@@ -551,11 +569,13 @@ static esp_err_t status_handler(httpd_req_t *req)
 
     int n = snprintf(json, sizeof(json),
                      "{\"version\":\"%s\",\"uptime\":\"%02lu:%02lu:%02lu\",\"time\":%lu,"
-                     "\"ws_clients\":%d,\"yaw\":%.1f,\"pitch\":%.1f,\"moving\":%d,\"powered\":%d,\"motors\":%d",
+                     "\"ws_clients\":%d,\"yaw\":%.1f,\"pitch\":%.1f,\"moving\":%d,\"powered\":%d,\"motors\":%d,"
+                     "\"camera\":%d,\"rssi\":%d,\"wifi\":\"%s\"",
                      FIRMWARE_VERSION, uptime / 3600, (uptime % 3600) / 60, uptime % 60,
                      (unsigned long)control_unix_time(), ws_client_count(),
                      y.deg, p.deg, (y.moving ? 1 : 0) | (p.moving ? 2 : 0),
-                     (y.powered ? 1 : 0) | (p.powered ? 2 : 0), stepper_is_enabled() ? 1 : 0);
+                     (y.powered ? 1 : 0) | (p.powered ? 2 : 0), stepper_is_enabled() ? 1 : 0,
+                     control_camera_ok() ? 1 : 0, control_wifi_rssi(), g_apMode ? "ap" : "sta");
     sensor_t *s = esp_camera_sensor_get();
     if (s && n > 0 && (size_t)n < sizeof(json)) {
         n += snprintf(json + n, sizeof(json) - n,
@@ -645,6 +665,12 @@ static esp_err_t stream_handler(httpd_req_t *req)
         httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"ESP32 Camera\"");
         httpd_resp_set_hdr(req, "Connection", "close");
         return httpd_resp_send(req, NULL, 0);
+    }
+    if (!control_camera_ok()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        return httpd_resp_sendstr(req, "camera not available");
     }
 
     camera_fb_t *fb = NULL;

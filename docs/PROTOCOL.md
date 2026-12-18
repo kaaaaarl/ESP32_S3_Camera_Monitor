@@ -79,6 +79,7 @@ successful Basic login also authorizes the client IP for 14 days (that is how th
 | `HELLO <version>` | Sent once right after the WebSocket connects, followed by one `STATE` |
 | `STATE <yaw_deg> <pitch_deg> <moving> <powered> <unix_seconds>` | Position report. `moving`/`powered` are bit masks (bit 0 = yaw, bit 1 = pitch). `unix_seconds` is 0 while the clock is not set (before 2024). Sent at 10 Hz while moving, 1 Hz when idle, and at once when a move starts or ends. Angles with one decimal. |
 | `PHOTO <id> <YYYYMMDD_HHMMSS>` | A photo was taken (by any client, e.g. the remote). Clients that want it download `/photo?id=<id>`; the web app saves it as `IMG_<YYYYMMDD_HHMMSS>.jpg`. Timestamp in board local time (`TIMEZONE` in `config.h`), `00000000_000000` while the clock is not set. |
+| `SYS <rssi_dbm> <sta\|ap> <camera>` | System health, on connect and every 5 s: Wi-Fi signal of the home network in dBm (0 in hotspot mode or when not connected; about -50 is excellent, below -80 the stream gets slow), Wi-Fi mode, camera found at boot (1/0). Without camera the board keeps running; `/stream` and `/capture` answer 503 and `PHOTO` replies `ERR PHOTO camera`. |
 | `MOTORS <0\|1>` | Motors on/off. Sent after `HELLO`/`STATE` on connect and to all clients when it changes. |
 | `LIMIT <axis> <min\|max>` | An axis hit a soft limit while jogging (`axis` = `yaw` or `pitch`) |
 

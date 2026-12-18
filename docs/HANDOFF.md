@@ -149,6 +149,9 @@ Working and tested on the board (2026-12-18):
   (motors on/off, kept across reboots)
 - Both motors move. `board_test.py` passes 14/14 with the motors wired.
 - OTA upload over Wi-Fi
+- Health reporting: `SYS <rssi> <sta|ap> <camera>` event every 5 s, Wi-Fi signal bars and
+  "NO CAMERA" in the overlay, signal in `/status` and the serial log. Without a camera the
+  board still boots (Wi-Fi, motors, web app) instead of stopping.
 
 Open:
 
@@ -157,6 +160,10 @@ Open:
 - **Buffer capacitors** (470-1000 µF per ULN2003 board) are not fitted yet. That matters
   when everything runs on USB power (`docs/WIRING.md`).
 - Mechanical issues on the mount are being worked on.
+- **Stream speed varies** (2026-12-18 afternoon: 0.3-1 fps, photos 0.7-6 s, ping up to 835 ms)
+  although the signal is good (-55 to -58 dBm) and the camera reports no errors. Morning:
+  10-12 fps with the same firmware. Most likely a busy/noisy 2.4 GHz channel; check the
+  FRITZ!Box channel/neighbours, or compare in hotspot mode (`NET_MODE_AP`).
 - Soft limits are relative to the power-on position (there are no end switches): power
   the mount up centred, or use ZERO.
 - The "Firmware update" link in the web app menu opens `:8080/update` with a GET, which

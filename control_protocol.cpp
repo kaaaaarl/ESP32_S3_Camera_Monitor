@@ -19,6 +19,7 @@
 #include "esp_camera.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_wifi.h"
 
 #include "config.h"
 #include "led_control.h"
@@ -98,6 +99,30 @@ size_t control_format_state(char *buf, size_t len)
     int n = snprintf(buf, len, "STATE %.1f %.1f %d %d %lu",
                      round1(y.deg), round1(p.deg), moving, powered,
                      (unsigned long)control_unix_time());
+    return (n < 0) ? 0 : ((size_t)n >= len ? len - 1 : (size_t)n);
+}
+
+extern bool g_apMode;      // ESP32_S3_Camera_Monitor.ino
+extern bool g_cameraOk;    // ESP32_S3_Camera_Monitor.ino
+
+int control_wifi_rssi(void)
+{
+    wifi_ap_record_t ap;
+    if (g_apMode || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return 0;
+    }
+    return ap.rssi;
+}
+
+bool control_camera_ok(void)
+{
+    return g_cameraOk;
+}
+
+size_t control_format_sys(char *buf, size_t len)
+{
+    int n = snprintf(buf, len, "SYS %d %s %d", control_wifi_rssi(), g_apMode ? "ap" : "sta",
+                     g_cameraOk ? 1 : 0);
     return (n < 0) ? 0 : ((size_t)n >= len ? len - 1 : (size_t)n);
 }
 

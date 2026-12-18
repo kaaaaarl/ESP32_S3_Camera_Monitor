@@ -54,6 +54,10 @@ unsigned long startTime = 0;
 // true when the board runs its own hotspot (AP mode or STA fallback)
 bool g_apMode = false;
 
+// false when the camera was not found at boot (loose ribbon cable, ...).
+// The board then keeps running without it: Wi-Fi, motors and web app stay up.
+bool g_cameraOk = false;
+
 void startCameraServer();
 void videoRecordTask(void *pvParameters);
 
@@ -88,7 +92,7 @@ static void startNetwork() {
   }
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("[WiFi] Connected, IP %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("[WiFi] Connected, IP %s, signal %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
   } else {
 #if WIFI_AP_FALLBACK
     Serial.println("[WiFi] Home Wi-Fi not reachable, falling back to hotspot");
@@ -174,23 +178,33 @@ void setup() {
   }
 
   // camera init / 摄像头初始化 / 摄像头初始化
+  // A failed init cleans up after itself, so one retry is safe (the probe
+  // sometimes fails right after a reset).
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
-    Serial.printf("Camera init failed with error 0x%x / 摄像头初始化失败，错误代码 0x%x", err);
-    // 设置LED为摄像头错误状态 / Set LED to camera error status
-    led_set_status(LED_CAMERA_ERROR);
-    return;
+    Serial.printf("Camera init failed (0x%x), retrying once...\n", err);
+    delay(500);
+    err = esp_camera_init(&config);
   }
+  if (err != ESP_OK) {
+    // Keep going without camera: Wi-Fi, motors and the web app still work and
+    // report the problem (SYS event, /status), instead of a silent board.
+    Serial.printf("Camera init failed with error 0x%x: check the camera ribbon cable. "
+                  "Continuing without camera.\n", err);
+    led_set_status(LED_CAMERA_ERROR);
+  } else {
+    g_cameraOk = true;
+    // 摄像头初始化成功，设置LED为就绪状态 / Camera init successful, set LED to ready status
+    led_set_status(LED_CAMERA_READY);
 
-  // 摄像头初始化成功，设置LED为就绪状态 / Camera init successful, set LED to ready status
-  led_set_status(LED_CAMERA_READY);
-
-  sensor_t * s = esp_camera_sensor_get();
-  // initial sensors are flipped vertically and colors are a bit saturated / 初始传感器垂直翻转，颜色有点饱和
-  // 初始传感器垂直翻转，颜色有点饱和
-  s->set_vflip(s, 1); // flip it back / 翻转回来 / 翻转回来
-  s->set_brightness(s, 1); // up the brightness just a bit / 稍微提高亮度 / 稍微提高亮度
-  s->set_saturation(s, 0); // lower the saturation / 降低饱和度 / 降低饱和度
+    sensor_t * s = esp_camera_sensor_get();
+    // initial sensors are flipped vertically and colors are a bit saturated / 初始传感器垂直翻转，颜色有点饱和
+    if (s) {
+      s->set_vflip(s, 1); // flip it back / 翻转回来
+      s->set_brightness(s, 1); // up the brightness just a bit / 稍微提高亮度
+      s->set_saturation(s, 0); // lower the saturation / 降低饱和度
+    }
+  }
   
   startNetwork();
 
@@ -229,7 +243,8 @@ void setup() {
 #endif
 
   IPAddress ip = g_apMode ? WiFi.softAPIP() : WiFi.localIP();
-  Serial.printf("Camera Ready! Open http://%s or http://%s.local\n", ip.toString().c_str(), MDNS_HOSTNAME);
+  Serial.printf("%s Open http://%s or http://%s.local\n", g_cameraOk ? "Camera Ready!" : "Ready WITHOUT CAMERA!",
+                ip.toString().c_str(), MDNS_HOSTNAME);
 }
 
 // 视频录制任务 / Video recording task / Video recording task / Video recording task
@@ -268,6 +283,17 @@ void videoRecordTask(void *pvParameters) {
 
 void loop() {
   delay(1000);
+
+  // Wi-Fi signal in the serial log once a minute (weak signal = slow stream)
+  static unsigned long last_rssi = 0;
+  if (!g_apMode && millis() - last_rssi >= 60000) {
+    last_rssi = millis();
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("[WiFi] signal %d dBm\n", WiFi.RSSI());
+    } else {
+      Serial.println("[WiFi] not connected");
+    }
+  }
 
   // 每小时清理一次过期会话 / Clean up expired sessions every hour
   static unsigned long last_cleanup = 0;

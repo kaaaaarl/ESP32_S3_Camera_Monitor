@@ -56,6 +56,15 @@ int control_exec(const char *line, char *reply, size_t reply_len);
 size_t control_format_state(char *buf, size_t len);
 
 /** "LIMIT <yaw|pitch> <min|max>"; returns the length. */
+// Wi-Fi signal of the home network in dBm (0 in hotspot mode / not connected).
+int control_wifi_rssi(void);
+
+// Camera found at boot.
+bool control_camera_ok(void);
+
+// "SYS <rssi_dbm> <sta|ap> <camera 0|1>" event line.
+size_t control_format_sys(char *buf, size_t len);
+
 // "MOTORS <0|1>" event line (motors on/off).
 size_t control_format_motors(char *buf, size_t len);
 
